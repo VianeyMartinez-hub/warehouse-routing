@@ -1,0 +1,55 @@
+import gymnasium as gym
+from gymnasium import spaces
+import numpy as np
+
+
+class WarehouseEnv(gym.Env):
+    def __init__(self, stage=1):
+        super().__init__()
+        if stage != 1:
+            raise NotImplementedError("Only Stage 1 is implemented.")
+
+        self.stage = stage
+        self.grid_size = 10
+        self.max_steps = 200
+
+        # Actions: 0 = up, 1 = down, 2 = left, 3 = right.
+        self.action_space = spaces.Discrete(4)
+
+        high = np.ones(212, dtype=np.float32)
+        high[0:6] = 9
+        high[107:207] = 5
+        high[207] = 100
+        high[209:211] = 9
+        self.observation_space = spaces.Box(
+            low=np.zeros(212, dtype=np.float32), high=high, dtype=np.float32
+        )
+
+        self.reset()
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        self.forklift_position = (0, 0)
+        self.package_position = (0, 4)
+        self.delivery_position = (4, 4)
+        self.carrying = False
+        self.delivered = False
+        self.step_count = 0
+        return self._get_obs(), {"delivered": self.delivered}
+
+    def _get_obs(self):
+        obs = np.zeros(212, dtype=np.float32)
+        obs[0:2] = self.forklift_position
+        obs[2:4] = self.package_position
+        obs[4:6] = self.delivery_position
+        obs[6] = self.carrying
+
+        # Reserve 7:107 for walls and 107:207 for moving obstacles.
+        # Moving obstacles: 0 = empty, 1 = up, 2 = down, 3 = left, 4 = right, 5 = stopped.
+        # Both maps use row order: cell index = row * 10 + column.
+        obs[207] = 100  # Full battery; battery constraints are disabled.
+        # 208 = battery enabled, 209:211 = charger position, 211 = charger enabled.
+        return obs
+
+    def step(self, action):
+        raise NotImplementedError("Movement has not been implemented yet.")
