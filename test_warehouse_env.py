@@ -31,7 +31,7 @@ class TestWarehouseEnv(unittest.TestCase):
         self.assertEqual(info, {"delivered": False})
 
     def test_reset_restores_state(self):
-        # Change state directly because movement is not implemented yet.
+        # Change the episode state to check that reset clears everything.
         self.env.forklift_position = (3, 4)
         self.env.package_position = (2, 2)
         self.env.delivery_position = (8, 8)
@@ -70,12 +70,212 @@ class TestWarehouseEnv(unittest.TestCase):
         self.assertEqual(next_info, {"delivered": False})
 
     def test_unimplemented_features(self):
-        with self.assertRaises(NotImplementedError):
-            self.env.step(0)
         for stage in range(2, 6):
             with self.subTest(stage=stage):
                 with self.assertRaises(NotImplementedError):
                     WarehouseEnv(stage=stage)
+
+    def test_movement_in_all_directions(self):
+        for action, expected in enumerate(((3, 4), (5, 4), (4, 3), (4, 5))):
+            with self.subTest(action=action):
+                self.env.reset()
+                self.env.forklift_position = (4, 4)
+                obs, reward, terminated, truncated, info = self.env.step(action)
+                self.assertEqual(self.env.forklift_position, expected)
+                np.testing.assert_array_equal(obs[:2], expected)
+                self.assertTrue(self.env.observation_space.contains(obs))
+                self.assertEqual(reward, -1)
+                self.assertEqual(self.env.step_count, 1)
+                self.assertFalse(terminated)
+                self.assertFalse(truncated)
+                self.assertEqual(info, {"delivered": False})
+
+    def test_boundaries(self):
+        for action, position in enumerate(((0, 4), (9, 4), (4, 0), (4, 9))):
+            with self.subTest(action=action):
+                self.env.reset()
+                self.env.forklift_position = position
+                obs, reward, terminated, truncated, info = self.env.step(action)
+                self.assertEqual(self.env.forklift_position, position)
+                np.testing.assert_array_equal(obs[:2], position)
+                self.assertTrue(self.env.observation_space.contains(obs))
+                self.assertEqual(reward, -2)
+                self.assertEqual(self.env.step_count, 1)
+                self.assertFalse(terminated)
+                self.assertFalse(truncated)
+
+    def test_valid_and_blocked_moves_count(self):
+        for action in (0, 3, 2, 2):
+            self.env.step(action)
+        self.assertEqual(self.env.step_count, 4)
+        self.assertEqual(self.env.forklift_position, (0, 0))
+
+    def test_invalid_actions_leave_state_unchanged(self):
+        for action in (-1, 4, 10, 1.5, "right", None):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(ValueError, "Action must be"):
+                    self.env.step(action)
+                self.assertEqual(self.env.forklift_position, (0, 0))
+                self.assertEqual(self.env.step_count, 0)
+
+    def test_episode_limit(self):
+        # Alternate valid moves so the forklift stays inside the grid.
+        for step in range(1, 201):
+            action = 3 if step % 2 else 2
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            self.assertEqual(self.env.step_count, step)
+            self.assertEqual(reward, -1)
+            self.assertFalse(terminated)
+            self.assertEqual(truncated, step == 200)
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            self.env.step(3)
+        self.assertEqual(self.env.step_count, 200)
+        self.assertEqual(self.env.forklift_position, (0, 0))
+
+    def test_blocked_moves_reach_episode_limit(self):
+        for step in range(1, 201):
+            obs, reward, terminated, truncated, info = self.env.step(0)
+            self.assertEqual(reward, -2)
+            self.assertFalse(terminated)
+            self.assertEqual(truncated, step == 200)
+        self.assertEqual(self.env.forklift_position, (0, 0))
+        self.assertEqual(self.env.step_count, 200)
+
+    def test_reset_after_movement_and_timeout(self):
+        self.env.step(3)
+        obs, info = self.env.reset()
+        np.testing.assert_array_equal(obs[:2], [0, 0])
+        self.assertEqual(self.env.step_count, 0)
+        for _ in range(200):
+            self.env.step(0)
+        self.env.reset()
+        self.assertEqual(self.env.step_count, 0)
+        obs, reward, terminated, truncated, info = self.env.step(3)
+        np.testing.assert_array_equal(obs[:2], [0, 1])
+        self.assertEqual(self.env.step_count, 1)
+        self.assertFalse(truncated)
+
+    def test_step_observations_are_independent(self):
+        first_obs, _, _, _, _ = self.env.step(3)
+        second_obs, _, _, _, _ = self.env.step(3)
+        np.testing.assert_array_equal(first_obs[:2], [0, 1])
+        second_obs[:] = -1
+        self.assertEqual(self.env.forklift_position, (0, 2))
+
+    def test_delivery_requires_package(self):
+        initial_obs, _ = self.env.reset()
+        for action in (1, 1, 1, 1, 3, 3, 3, 3):
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            np.testing.assert_array_equal(obs[2:], initial_obs[2:])
+            self.assertEqual(reward, -1)
+            self.assertFalse(terminated)
+            self.assertFalse(self.env.carrying)
+            self.assertEqual(info, {"delivered": False})
+        self.assertEqual(self.env.forklift_position, (4, 4))
+
+    def test_automatic_pickup(self):
+        for column in range(1, 5):
+            obs, reward, terminated, truncated, info = self.env.step(3)
+            self.assertEqual(self.env.forklift_position, (0, column))
+            self.assertEqual(self.env.carrying, column == 4)
+            self.assertEqual(obs[6], int(column == 4))
+            np.testing.assert_array_equal(obs[2:4], [0, 4])
+            self.assertTrue(self.env.observation_space.contains(obs))
+            self.assertEqual(reward, -1)
+            self.assertFalse(terminated)
+            self.assertFalse(truncated)
+            self.assertEqual(info, {"delivered": False})
+        self.assertEqual(self.env.step_count, 4)
+
+    def test_movement_and_revisiting_package_while_carrying(self):
+        for _ in range(4):
+            self.env.step(3)
+        for action, position in ((1, (1, 4)), (0, (0, 4)), (2, (0, 3)), (3, (0, 4))):
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            self.assertEqual(self.env.forklift_position, position)
+            self.assertTrue(self.env.carrying)
+            self.assertEqual(obs[6], 1)
+            np.testing.assert_array_equal(obs[2:4], [0, 4])
+            self.assertEqual(reward, -1)
+            self.assertFalse(terminated)
+        obs, reward, terminated, truncated, info = self.env.step(0)
+        self.assertEqual(reward, -2)
+        self.assertEqual(obs[6], 1)
+        self.assertEqual(self.env.step_count, 9)
+
+    def test_reset_after_pickup(self):
+        for _ in range(4):
+            self.env.step(3)
+        self.assertTrue(self.env.carrying)
+        obs, info = self.env.reset()
+        self.assertFalse(self.env.carrying)
+        self.assertEqual(obs[6], 0)
+        np.testing.assert_array_equal(obs[:4], [0, 0, 0, 4])
+        self.assertEqual(self.env.step_count, 0)
+        self.assertEqual(info, {"delivered": False})
+
+    def test_complete_delivery_route(self):
+        total_reward = 0
+        for step, action in enumerate((3, 3, 3, 3, 1, 1, 1, 1), start=1):
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            total_reward += reward
+            self.assertEqual(reward, 20 if step == 8 else -1)
+            self.assertEqual(terminated, step == 8)
+            self.assertFalse(truncated)
+            self.assertEqual(info, {"delivered": step == 8})
+            self.assertTrue(self.env.observation_space.contains(obs))
+        self.assertEqual(self.env.forklift_position, (4, 4))
+        self.assertEqual(self.env.step_count, 8)
+        self.assertEqual(total_reward, 13)
+        self.assertTrue(self.env.delivered)
+        self.assertFalse(self.env.carrying)
+        np.testing.assert_array_equal(obs[:7], [4, 4, 0, 4, 4, 4, 0])
+
+    def test_actions_after_delivery_require_reset(self):
+        for action in (3, 3, 3, 3, 1, 1, 1, 1):
+            self.env.step(action)
+        for action in range(4):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(RuntimeError, "reset"):
+                    self.env.step(action)
+        self.assertEqual(self.env.forklift_position, (4, 4))
+        self.assertEqual(self.env.step_count, 8)
+        self.assertTrue(self.env.delivered)
+
+    def test_reset_allows_another_delivery(self):
+        for _ in range(2):
+            obs, info = self.env.reset()
+            np.testing.assert_array_equal(obs[:7], [0, 0, 0, 4, 4, 4, 0])
+            self.assertEqual(self.env.step_count, 0)
+            self.assertFalse(self.env.carrying)
+            self.assertFalse(self.env.delivered)
+            self.assertEqual(info, {"delivered": False})
+            for action in (3, 3, 3, 3, 1, 1, 1, 1):
+                obs, reward, terminated, truncated, info = self.env.step(action)
+            self.assertEqual(reward, 20)
+            self.assertTrue(terminated)
+            self.assertFalse(truncated)
+            self.assertEqual(info, {"delivered": True})
+            self.assertEqual(self.env.step_count, 8)
+
+    def test_delivery_on_step_200(self):
+        # Use blocked moves to delay the eight-move delivery route.
+        for _ in range(192):
+            self.env.step(0)
+        for action in (3, 3, 3, 3, 1, 1, 1):
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            self.assertFalse(terminated)
+            self.assertFalse(truncated)
+        self.assertEqual(self.env.step_count, 199)
+        obs, reward, terminated, truncated, info = self.env.step(1)
+        self.assertEqual(self.env.step_count, 200)
+        self.assertEqual(self.env.forklift_position, (4, 4))
+        self.assertEqual(reward, 20)
+        self.assertTrue(terminated)
+        self.assertFalse(truncated)
+        self.assertEqual(info, {"delivered": True})
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            self.env.step(1)
 
 
 if __name__ == "__main__":
