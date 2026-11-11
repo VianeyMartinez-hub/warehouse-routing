@@ -52,4 +52,30 @@ class WarehouseEnv(gym.Env):
         return obs
 
     def step(self, action):
-        raise NotImplementedError("Movement has not been implemented yet.")
+        if not self.action_space.contains(action):
+            raise ValueError("Action must be 0 (up), 1 (down), 2 (left), or 3 (right).")
+        if self.delivered or self.step_count >= self.max_steps:
+            raise RuntimeError("Episode has ended; call reset() before step().")
+
+        moves = ((-1, 0), (1, 0), (0, -1), (0, 1))
+        row_change, column_change = moves[int(action)]
+        row, column = self.forklift_position
+        next_row = row + row_change
+        next_column = column + column_change
+
+        if 0 <= next_row < self.grid_size and 0 <= next_column < self.grid_size:
+            self.forklift_position = (next_row, next_column)
+            reward = -1
+            if not self.carrying and self.forklift_position == self.package_position:
+                self.carrying = True
+            if self.carrying and self.forklift_position == self.delivery_position:
+                self.carrying = False
+                self.delivered = True
+                reward = 20
+        else:
+            reward = -2
+
+        self.step_count += 1
+        terminated = self.delivered
+        truncated = self.step_count >= self.max_steps and not terminated
+        return self._get_obs(), reward, terminated, truncated, {"delivered": self.delivered}
