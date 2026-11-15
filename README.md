@@ -77,10 +77,50 @@ For training, keep both `terminated` and `truncated` in stored transitions. Eith
 
 Stage 1 uses fixed positions and deterministic movement, so the same actions give the same results across seeds. For repeatable random action sampling, also call `env.action_space.seed(seed)`.
 
+## DQN agent (Phase 1)
+
+`dqn_agent.py` contains the Q-network, epsilon-greedy action selection, and a target network. The network maps the 212-value observation to one Q-value per action (128 → 128 hidden units). Epsilon decays linearly, for example from 1.0 to 0.05. The target network is a frozen copy of the Q-network that computes learning targets and is synced every `target_update_every` learning steps. Training uses Huber loss with gradient clipping.
+
+`agent.learn(batch)` takes the six arrays returned by `ReplayBuffer.sample()`. Only `terminated` removes the future-value term from the target; `truncated` transitions are still bootstrapped, because a timeout does not mean the next state has no future.
+
+Wrap the environment with `ScaleObservation` from `wrappers.py` before training. It divides each value by its maximum from the observation space so all inputs are between 0 and 1 (for example, battery 100 becomes 1.0).
+
+```python
+from dqn_agent import DQNAgent, EpsilonSchedule
+from warehouse_env import WarehouseEnv
+from wrappers import ScaleObservation
+
+env = ScaleObservation(WarehouseEnv(stage=1))
+agent = DQNAgent(state_dim=212, n_actions=4, epsilon=EpsilonSchedule(1.0, 0.05, 8_000), seed=0)
+obs, info = env.reset(seed=0)
+action = agent.select_action(obs, step=0)        # explores (epsilon from the schedule)
+action = agent.select_action(obs, greedy=True)   # evaluation
+loss = agent.learn(buffer.sample(64))
+```
+
+Run everyone's tests (environment, replay buffer, and DQN agent) together:
+
+```bash
+python -m unittest
+```
+
+Sanity checks that training actually works:
+
+```bash
+python sanity_check.py stage1     # greedy policy should reach +13 in 8 steps
+python sanity_check.py cartpole   # greedy policy should average at least 100 (random is ~22)
+```
+
 ## Files
 
 - `warehouse_env.py`: Stage 1 environment with movement, pickup, delivery, and episode limits.
 - `test_warehouse_env.py`: Focused tests for the current implementation.
-- `requirements.txt`: NumPy and Gymnasium versions.
+- `replay_buffer.py`: Experience replay buffer with `push()` and `sample()`.
+- `test_replay_buffer.py`: Tests for the replay buffer.
+- `dqn_agent.py`: DQN agent with Q-network, epsilon-greedy action selection, and target network.
+- `wrappers.py`: `ScaleObservation`, which scales observations to the range 0 to 1.
+- `test_dqn_agent.py`: Tests for the DQN agent and observation scaling.
+- `sanity_check.py`: Short training runs on Stage 1 and CartPole.
+- `requirements.txt`: NumPy, Gymnasium, and PyTorch versions.
 
-Virtual environments and Python caches are excluded from Git.
+Virtual environments, Python caches, saved models (`*.pt`), and training output (`runs/`) are excluded from Git.
