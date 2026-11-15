@@ -2,6 +2,7 @@ import random
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 
@@ -99,7 +100,8 @@ class DQNAgent:
         - Learns from its moves
     """
 
-    def __init__(self, state_dim, n_actions, hidden_size=128, epsilon=None, seed=None):
+    def __init__(self, state_dim, n_actions, hidden_size=128, epsilon=None, seed=None, 
+                 learning_rate=1e-3, gamma=0.99, target_update_every=500, grad_clip_norm=10.0):
         """
             Args:
                 state_dim: how many numbers describe a situation (212 for the warehouse).
@@ -108,6 +110,10 @@ class DQNAgent:
                 epsilon: an EpsilonSchedule. If None, the default schedule is used.
                 seed: a number that makes the random parts repeatable, so the
                 same seed gives the same results every time it runs.
+                learning_rate: how big each knob nudge is
+                gamma: how much future points count
+                target_update_every: learning steps between photocopies
+                grad_clip_norm: the biggest nudge allowed (rail just in case)
         """
 
         if seed is not None:
@@ -118,9 +124,15 @@ class DQNAgent:
         self.n_actions = n_actions
         self.epsilon = epsilon or EpsilonSchedule()
         self.rng = random.Random(seed)  # the agent's own token for exploring
-
-        # The network that scores every move.
-        self.q_network = QNetwork(state_dim, n_actions, hidden_size)
+        self.gamma = gamma
+        self.target_update_every = target_update_every
+        self.grad_clip_norm = grad_clip_norm
+        
+        self.q_network = QNetwork(state_dim, n_actions, hidden_size) # The network that scores every move.
+        self.target_network = QNetwork(state_dim, n_actions, hidden_size) # the frozen photocopy
+        self.sync_target() # start as an exact copy
+        self.optimizer = torch.optim.Adam(self.q_network.parameters(), lr=learning_rate) # the smart nudger
+        self.learn_steps = 0 # counts learning steps
 
     def q_values(self, state):
         """
@@ -157,3 +169,86 @@ class DQNAgent:
 
         # Exploit: gives the position of the highest score.
         return int(self.q_values(state).argmax())
+
+    def compute_targets(self, rewards, next_states, terminated):
+        """
+        Calculate the "better answer" for a batch of cards.
+
+        better answer = reward + gamma * (best photocopy score from the next square)
+
+        If the job is done (terminated), there is no next square, so the better
+        answer is just the reward. A timeout (truncated) is not passed in here
+        on purpose: the robot could have kept going, so its future still counts.
+
+        Args:
+            rewards: tensor of shape (batch_size).
+            next_states: tensor of shape (batch_size, state_dim).
+            terminated: tensor of 0.0 / 1.0, shape (batch_size).
+
+        Returns:
+            A tensor of shape (batch_size) with one better answer per card.
+        """
+        with torch.no_grad():  # the answer key is never nudged
+            # Best of the 4 photocopy scores, for every next square.
+            best_next = self.target_network(next_states).max(dim=1).values
+            # (1 - terminated) is 0 when the job is done, which removes the future part.
+            return rewards + self.gamma * best_next * (1.0 - terminated)
+
+    def learn(self, batch):
+        """
+        One learning step: compare guesses to better answers and nudge the knobs.
+
+        Args:
+            batch: the six arrays from ReplayBuffer.sample():
+                (states, actions, rewards, next_states, terminated, truncated).
+
+        Returns:
+            The loss (how wrong the guesses were) as a float, for logging.
+        """
+        states, actions, rewards, next_states, terminated, _truncated = batch
+
+        # Turn the NumPy arrays from the notebook into PyTorch tensors.
+        states = torch.as_tensor(states, dtype=torch.float32)
+        actions = torch.as_tensor(actions, dtype=torch.int64)
+        rewards = torch.as_tensor(rewards, dtype=torch.float32)
+        next_states = torch.as_tensor(next_states, dtype=torch.float32)
+        terminated = torch.as_tensor(terminated, dtype=torch.float32)
+
+        # 1. Guess: the main network scores all 4 moves for each card, and
+        #    gather() keeps only the score of the move that was actually made.
+        all_scores = self.q_network(states)
+        guesses = all_scores.gather(1, actions.unsqueeze(1)).squeeze(1)
+
+        # 2. Better answer, from the frozen photocopy.
+        targets = self.compute_targets(rewards, next_states, terminated)
+
+        # 3. How wrong were we? Huber loss treats huge errors more gently than
+        #    squared error, so one strange card can't yank the knobs too far.
+        loss = F.smooth_l1_loss(guesses, targets)
+
+        # 4. Nudge the knobs.
+        self.optimizer.zero_grad()  # clear the blame from the last step
+        loss.backward()             # backpropagation: work out each knob's blame
+        # Safety rail: limit how big the nudge can be.
+        nn.utils.clip_grad_norm_(self.q_network.parameters(), self.grad_clip_norm)
+        self.optimizer.step()       # nudge every knob
+
+        # 5. Every target_update_every steps, refresh the photocopy.
+        self.learn_steps += 1
+        if self.learn_steps % self.target_update_every == 0:
+            self.sync_target()
+
+        return float(loss.item())
+
+    def sync_target(self):
+        """Copy the main network's knobs into the target network (new photocopy)."""
+        self.target_network.load_state_dict(self.q_network.state_dict())
+
+    def save(self, path):
+        """Save the trained knobs to a file, e.g. "model.pt"."""
+        torch.save(self.q_network.state_dict(), path)
+
+    def load(self, path):
+        """Load knobs from a file into both the main network and the photocopy."""
+        self.q_network.load_state_dict(torch.load(path))
+        self.sync_target()
