@@ -70,7 +70,7 @@ class TestWarehouseEnv(unittest.TestCase):
         self.assertEqual(next_info, {"delivered": False})
 
     def test_unimplemented_features(self):
-        for stage in range(2, 6):
+        for stage in range(3, 6):
             with self.subTest(stage=stage):
                 with self.assertRaises(NotImplementedError):
                     WarehouseEnv(stage=stage)
@@ -276,6 +276,110 @@ class TestWarehouseEnv(unittest.TestCase):
         self.assertEqual(info, {"delivered": True})
         with self.assertRaisesRegex(RuntimeError, "reset"):
             self.env.step(1)
+
+
+    def test_wall_maps_for_both_stages(self):
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                env = WarehouseEnv(stage=stage)
+                obs, _ = env.reset(seed=0)
+                expected = np.zeros((10, 10), dtype=np.float32)
+                if stage == 2:
+                    expected[2, 3:6] = 1
+                np.testing.assert_array_equal(obs[7:107].reshape(10, 10), expected)
+                self.assertEqual(env.walls, {(2, 3), (2, 4), (2, 5)} if stage == 2 else set())
+                self.assertEqual(obs.shape, (212,))
+                self.assertEqual(obs.dtype, np.float32)
+                self.assertTrue(env.observation_space.contains(obs))
+                np.testing.assert_array_equal(obs[107:207], np.zeros(100))
+                np.testing.assert_array_equal(obs[207:], [100, 0, 0, 0, 0])
+
+    def test_stage2_wall_collisions(self):
+        env = WarehouseEnv(stage=2)
+        # Try entering each wall from every neighboring cell that is open.
+        for row, column in sorted(env.walls):
+            for action, (dr, dc) in enumerate(((-1, 0), (1, 0), (0, -1), (0, 1))):
+                start = (row - dr, column - dc)
+                if start in env.walls:
+                    continue
+                with self.subTest(wall=(row, column), action=action):
+                    env.reset()
+                    env.forklift_position = start
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    self.assertEqual(env.forklift_position, start)
+                    np.testing.assert_array_equal(obs[:2], start)
+                    self.assertEqual(reward, -2)
+                    self.assertEqual(env.step_count, 1)
+                    self.assertFalse(terminated)
+                    self.assertFalse(truncated)
+                    self.assertEqual(info, {"delivered": False})
+
+    def test_stage2_complete_delivery_route(self):
+        env = WarehouseEnv(stage=2)
+        total_reward = 0
+        route = [3] * 4 + [1] + [3] * 2 + [1] * 3 + [2] * 2
+        for step, action in enumerate(route, start=1):
+            obs, reward, terminated, truncated, info = env.step(action)
+            total_reward += reward
+            self.assertNotIn(env.forklift_position, env.walls)
+            self.assertTrue(env.observation_space.contains(obs))
+            self.assertEqual(reward, 20 if step == 12 else -1)
+            self.assertEqual(terminated, step == 12)
+            self.assertFalse(truncated)
+            self.assertEqual(info, {"delivered": step == 12})
+            self.assertEqual(obs[6], int(4 <= step < 12))
+            np.testing.assert_array_equal(obs[2:4], [0, 4])
+        self.assertEqual(env.forklift_position, (4, 4))
+        self.assertEqual(env.step_count, 12)
+        self.assertEqual(total_reward, 9)
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            env.step(3)
+
+    def test_stage2_reset_restores_walls(self):
+        env = WarehouseEnv(stage=2)
+        initial_obs, _ = env.reset()
+        for action in [3] * 4 + [1] + [3] * 2 + [1] * 3 + [2] * 2:
+            env.step(action)
+        env.walls.clear()
+        obs, info = env.reset()
+        np.testing.assert_array_equal(obs, initial_obs)
+        self.assertEqual(env.stage, 2)
+        self.assertEqual(env.walls, {(2, 3), (2, 4), (2, 5)})
+        self.assertEqual(env.step_count, 0)
+        self.assertFalse(env.carrying)
+        self.assertFalse(env.delivered)
+        self.assertEqual(info, {"delivered": False})
+
+    def test_stage2_wall_collisions_reach_step_limit(self):
+        env = WarehouseEnv(stage=2)
+        for action in [3] * 4 + [1]:
+            env.step(action)
+        for step in range(6, 201):
+            obs, reward, terminated, truncated, info = env.step(1)
+            np.testing.assert_array_equal(obs[:2], [1, 4])
+            self.assertEqual(reward, -2)
+            self.assertEqual(env.step_count, step)
+            self.assertFalse(terminated)
+            self.assertEqual(truncated, step == 200)
+            self.assertEqual(info, {"delivered": False})
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            env.step(3)
+
+    def test_stage2_delivery_on_step_200(self):
+        env = WarehouseEnv(stage=2)
+        for _ in range(188):
+            env.step(0)
+        route = [3] * 4 + [1] + [3] * 2 + [1] * 3 + [2] * 2
+        for action in route[:-1]:
+            _, _, terminated, truncated, _ = env.step(action)
+            self.assertFalse(terminated)
+            self.assertFalse(truncated)
+        _, reward, terminated, truncated, info = env.step(route[-1])
+        self.assertEqual(env.step_count, 200)
+        self.assertEqual(reward, 20)
+        self.assertTrue(terminated)
+        self.assertFalse(truncated)
+        self.assertEqual(info, {"delivered": True})
 
 
 if __name__ == "__main__":

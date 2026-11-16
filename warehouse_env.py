@@ -6,8 +6,8 @@ import numpy as np
 class WarehouseEnv(gym.Env):
     def __init__(self, stage=1):
         super().__init__()
-        if stage != 1:
-            raise NotImplementedError("Only Stage 1 is implemented.")
+        if stage not in (1, 2):
+            raise NotImplementedError("Only Stages 1 and 2 are implemented.")
 
         self.stage = stage
         self.grid_size = 10
@@ -35,6 +35,7 @@ class WarehouseEnv(gym.Env):
         self.carrying = False
         self.delivered = False
         self.step_count = 0
+        self.walls = {(2, 3), (2, 4), (2, 5)} if self.stage == 2 else set()
         return self._get_obs(), {"delivered": self.delivered}
 
     def _get_obs(self):
@@ -44,7 +45,10 @@ class WarehouseEnv(gym.Env):
         obs[4:6] = self.delivery_position
         obs[6] = self.carrying
 
-        # Reserve 7:107 for walls and 107:207 for moving obstacles.
+        for row, column in self.walls:
+            obs[7 + row * self.grid_size + column] = 1
+
+        # Reserve 107:207 for moving obstacles.
         # Moving obstacles: 0 = empty, 1 = up, 2 = down, 3 = left, 4 = right, 5 = stopped.
         # Both maps use row order: cell index = row * 10 + column.
         obs[207] = 100  # Full battery; battery constraints are disabled.
@@ -63,7 +67,8 @@ class WarehouseEnv(gym.Env):
         next_row = row + row_change
         next_column = column + column_change
 
-        if 0 <= next_row < self.grid_size and 0 <= next_column < self.grid_size:
+        if (0 <= next_row < self.grid_size and 0 <= next_column < self.grid_size
+                and (next_row, next_column) not in self.walls):
             self.forklift_position = (next_row, next_column)
             reward = -1
             if not self.carrying and self.forklift_position == self.package_position:
