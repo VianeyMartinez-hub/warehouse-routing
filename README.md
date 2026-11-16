@@ -14,7 +14,11 @@ Reaching `(4, 4)` while carrying the package automatically delivers it. That ste
 
 After delivery or a timeout, call `reset()` before taking another action. Reset restores the starting positions, clears carrying and delivery status, and sets the step counter to zero.
 
-The route right four times, then down four times, completes delivery in eight moves with a total reward of +13. Stages 2-5 are not implemented yet.
+In Stage 1, the route right four times, then down four times, completes delivery in eight moves with a total reward of +13.
+
+Stage 2 adds three fixed walls at `(2, 3)`, `(2, 4)`, and `(2, 5)`. Use `WarehouseEnv(stage=2)` to select it. Trying to enter a wall leaves the forklift in place, gives -2, and counts as a step. The route right four times, down once, right twice, down three times, then left twice delivers in 12 moves for a total reward of +9. The starting positions, actions, pickup, delivery, and episode limit stay the same as Stage 1. Reset restores the stage's wall layout.
+
+Stages 3-5 are not implemented yet.
 
 ## Setup and tests
 
@@ -46,7 +50,7 @@ To run Gymnasium's API checker without rendering checks:
 python -c "from gymnasium.utils.env_checker import check_env; from warehouse_env import WarehouseEnv; check_env(WarehouseEnv(), skip_render_check=True)"
 ```
 
-Stage 1 has no renderer and is created directly rather than through `gymnasium.make()`.
+Both stages have no renderer and are created directly rather than through `gymnasium.make()`.
 
 ## Shared interface
 
@@ -69,13 +73,49 @@ Map cells use row order: `row * 10 + column`. Moving obstacle codes are 0 = empt
 
 In Stage 1, both maps are empty, the battery reads 100, and battery constraints and the charger are disabled. Charger coordinates are placeholders while the charger is disabled.
 
+In Stage 2, the wall map has three 1s at the fixed wall positions. The observation stays at 212 values. Moving obstacles and battery constraints remain disabled.
+
 The action space is `Discrete(4)`: 0 = up, 1 = down, 2 = left, and 3 = right. `reset()` returns `(obs, info)`, where `info["delivered"]` starts as `False`.
 
 `step(action)` returns `(obs, reward, terminated, truncated, info)`. Actions outside the action space raise `ValueError` without changing the state or step counter.
 
 For training, keep both `terminated` and `truncated` in stored transitions. Either flag ends the episode, but only `terminated` removes the future-value term from the learning target. `info["delivered"]` records success. DQN can use the fixed-length observation; tabular Q-learning can use `tuple(obs)` as its state key.
 
-Stage 1 uses fixed positions and deterministic movement, so the same actions give the same results across seeds. For repeatable random action sampling, also call `env.action_space.seed(seed)`.
+Stages 1 and 2 use fixed positions and deterministic movement, so the same actions give the same results across seeds. For repeatable random action sampling, also call `env.action_space.seed(seed)`.
+
+## Tabular Q-learning
+
+`q_learning.py` uses `(row, column, carrying)` from the raw observation to index a zero-filled `(10, 10, 2, 4)` NumPy table. Use a separate table for each stage. This compact state works for the fixed layouts in Stages 1 and 2.
+
+Training uses epsilon-greedy actions with random tie-breaking. It records delivery success, reward, steps, and both ending flags for each episode. Evaluation uses epsilon 0 and leaves the table unchanged. A terminal delivery removes future value from the update; a timeout still bootstraps.
+
+Run the initial Stage 1 experiment from Python:
+
+```python
+from q_learning import train, evaluate
+from warehouse_env import WarehouseEnv
+
+env = WarehouseEnv(stage=1)
+q_table, training = train(env, episodes=500, seed=0,
+                          alpha=0.1, gamma=0.99, epsilon=0.2)
+evaluation = evaluate(env, q_table, episodes=20, seed=0)
+print(evaluation["success_rate"])
+print(evaluation["average_reward"])
+print(evaluation["average_steps"])
+```
+
+The initial Stage 1 seed-0 run delivered in 482 of 500 training episodes. Success increased from 34/50 in the first 50 episodes to 50/50 in the last 50. Greedy evaluation delivered in all 20 episodes, with an average reward of +13 and 8 steps.
+
+Stage 2 used a fresh zero-filled table with the same settings: 500 episodes, seed 0, alpha 0.1, gamma 0.99, and epsilon 0.2. It delivered in 439/500 training episodes (87.8%).
+
+| Stage 2 training window | Deliveries | Average reward | Average steps |
+| --- | --- | --- | --- |
+| First 50 episodes | 25/50 | -149.06 | 148.34 |
+| Last 50 episodes | 50/50 | +4.52 | 15.88 |
+
+All 20 Stage 2 greedy evaluation episodes delivered in 12 steps for +9 reward. Evaluation used seed 0 and did not change the table. The first greedy route was right four times, left once, down once, left once, down three times, then right twice. It goes around the left end of the walls and matches the known shortest length.
+
+Both stage results are from one training seed, not a multi-seed comparison. To repeat Stage 2, use `WarehouseEnv(stage=2)` in the example above; `train()` creates a new table each time.
 
 ## DQN agent (Phase 1)
 
@@ -113,8 +153,10 @@ python sanity_check.py cartpole   # greedy policy should average at least 100 (r
 
 ## Files
 
-- `warehouse_env.py`: Stage 1 environment with movement, pickup, delivery, and episode limits.
+- `warehouse_env.py`: Stages 1 and 2, with movement, pickup, delivery, static walls, and episode limits.
 - `test_warehouse_env.py`: Focused tests for the current implementation.
+- `q_learning.py`: Tabular Q-learning functions, training, and greedy evaluation.
+- `test_q_learning.py`: Tests for Q-learning updates and episode loops.
 - `replay_buffer.py`: Experience replay buffer with `push()` and `sample()`.
 - `test_replay_buffer.py`: Tests for the replay buffer.
 - `dqn_agent.py`: DQN agent with Q-network, epsilon-greedy action selection, and target network.
