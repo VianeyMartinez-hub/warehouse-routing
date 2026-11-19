@@ -24,28 +24,32 @@ def find_path(start, goal, walls):
 
 
 def find_moving_obstacle_route(env):
-    # Search the actual step rules, including obstacle positions and directions.
-    start = (env.forklift_position, env.carrying,
+    # Search the actual rules, including patrols and battery when enabled.
+    start = (env.forklift_position, env.carrying, env.battery,
              tuple((item["position"], item["direction"]) for item in env.moving_obstacles))
     queue = deque([(start, [])])
-    visited = {start}
+    best_battery = {(start[0], start[1], start[3]): start[2]}
     while queue:
-        (position, carrying, obstacles), actions = queue.popleft()
+        (position, carrying, battery, obstacles), actions = queue.popleft()
         for action in range(4):
             env.forklift_position = position
             env.carrying = carrying
+            env.battery = battery
+            env.battery_depleted = False
             env.delivered = False
             env.step_count = len(actions)
             env.moving_obstacles = [{"position": cell, "direction": direction}
                                     for cell, direction in obstacles]
-            _, _, terminated, truncated, _ = env.step(action)
+            _, _, terminated, truncated, info = env.step(action)
             route = actions + [action]
-            if terminated:
+            if info["delivered"]:
                 return route
-            state = (env.forklift_position, env.carrying,
+            state = (env.forklift_position, env.carrying, env.battery,
                      tuple((item["position"], item["direction"]) for item in env.moving_obstacles))
-            if not truncated and state not in visited:
-                visited.add(state)
+            key = (state[0], state[1], state[3])
+            # A longer route to the same state only helps if it has more battery.
+            if not terminated and not truncated and env.battery > best_battery.get(key, -1):
+                best_battery[key] = env.battery
                 queue.append((state, route))
     raise AssertionError("No delivery route found within the episode limit.")
 
@@ -114,7 +118,7 @@ class TestWarehouseEnv(unittest.TestCase):
         self.assertEqual(next_info, {"delivered": False})
 
     def test_unimplemented_features(self):
-        for stage in range(5, 6):
+        for stage in (0, 6):
             with self.subTest(stage=stage):
                 with self.assertRaises(NotImplementedError):
                     WarehouseEnv(stage=stage)
@@ -724,6 +728,199 @@ class TestWarehouseEnv(unittest.TestCase):
                 self.assertEqual(reward, 20)
                 self.assertEqual(info, {"delivered": True})
                 self.assertEqual(env.forklift_position, env.delivery_position)
+
+
+    def test_stage5_initial_state_and_goals(self):
+        env = WarehouseEnv(stage=5)
+        for seed in range(50):
+            obs, info = env.reset(seed=seed)
+            self.assertEqual(env.battery, 100)
+            self.assertFalse(env.battery_depleted)
+            self.assertEqual(env.charging_station, (4, 4))
+            self.assertEqual(env.forklift_position, (0, 0))
+            self.assertEqual(env.walls, {(2, 3), (2, 4), (2, 5)})
+            self.assertEqual(env.moving_obstacles, [
+                {"position": (5, 2), "direction": 1},
+                {"position": (7, 7), "direction": -1},
+            ])
+            for position in (env.package_position, env.delivery_position):
+                self.assertNotIn(position, env.walls | {(0, 0), (4, 4), (5, 2), (7, 7)})
+            self.assertNotEqual(env.package_position, env.delivery_position)
+            np.testing.assert_array_equal(obs[207:], [100, 1, 4, 4, 1])
+            self.assertEqual(obs.shape, (212,))
+            self.assertEqual(obs.dtype, np.float32)
+            self.assertTrue(env.observation_space.contains(obs))
+            self.assertEqual(info, {"delivered": False, "battery_depleted": False})
+
+
+    def test_stage5_action_costs(self):
+        for action, position, reward in ((3, (0, 1), -1), (0, (0, 0), -2)):
+            with self.subTest(action=action):
+                env = WarehouseEnv(stage=5)
+                env.reset(seed=0)
+                obs, actual_reward, terminated, truncated, info = env.step(action)
+                self.assertEqual(env.forklift_position, position)
+                self.assertEqual(actual_reward, reward)
+                self.assertEqual(env.battery, 96)
+                self.assertEqual(obs[207], 96)
+                self.assertEqual(env.step_count, 1)
+                self.assertFalse(terminated)
+                self.assertFalse(truncated)
+                self.assertFalse(info["battery_depleted"])
+                self.assertEqual(env.moving_obstacles[0]["position"], (5, 3))
+        env = WarehouseEnv(stage=5)
+        env.forklift_position = (4, 2)
+        _, reward, _, _, _ = env.step(1)
+        self.assertEqual(reward, -2)
+        self.assertEqual(env.battery, 96)
+
+    def test_stage5_charging_on_arrival_and_while_carrying(self):
+        for carrying in (False, True):
+            for battery in (4, 40):
+                with self.subTest(carrying=carrying, battery=battery):
+                    env = WarehouseEnv(stage=5)
+                    env.forklift_position = (4, 3)
+                    env.carrying = carrying
+                    env.battery = battery
+                    obs, reward, terminated, truncated, info = env.step(3)
+                    self.assertEqual(env.forklift_position, (4, 4))
+                    self.assertEqual(env.battery, 100)
+                    self.assertEqual(obs[207], 100)
+                    self.assertEqual(env.carrying, carrying)
+                    self.assertEqual(reward, -1)
+                    self.assertFalse(terminated)
+                    self.assertFalse(truncated)
+                    self.assertFalse(info["battery_depleted"])
+                    self.assertEqual(env.moving_obstacles[0]["position"], (5, 3))
+
+    def test_stage5_charging_while_already_on_station(self):
+        env = WarehouseEnv(stage=5)
+        env.forklift_position = (4, 4)
+        env.battery = 4
+        # Block a move so the forklift stays on the charger.
+        env.moving_obstacles[0] = {"position": (5, 4), "direction": 1}
+        obs, reward, terminated, truncated, info = env.step(1)
+        self.assertEqual(env.forklift_position, (4, 4))
+        self.assertEqual(env.battery, 100)
+        self.assertEqual(reward, -2)
+        self.assertEqual(env.step_count, 1)
+        self.assertFalse(terminated)
+        self.assertFalse(info["battery_depleted"])
+
+    def test_stage5_delivery_on_last_battery_units(self):
+        for step_count in (0, 199):
+            with self.subTest(step_count=step_count):
+                env = WarehouseEnv(stage=5)
+                env.forklift_position = (0, 1)
+                env.package_position, env.delivery_position = (0, 1), (0, 2)
+                env.carrying = True
+                env.battery = 4
+                env.step_count = step_count
+                before = [item.copy() for item in env.moving_obstacles]
+                obs, reward, terminated, truncated, info = env.step(3)
+                self.assertEqual(reward, 20)
+                self.assertEqual(obs[207], 0)
+                self.assertTrue(terminated)
+                self.assertFalse(truncated)
+                self.assertEqual(info, {"delivered": True, "battery_depleted": False})
+                self.assertEqual(env.moving_obstacles, before)
+                with self.assertRaisesRegex(RuntimeError, "reset"):
+                    env.step(3)
+
+    def test_stage5_depletion_and_reset(self):
+        env = WarehouseEnv(stage=5)
+        initial, _ = env.reset(seed=0)
+        for step in range(1, 26):
+            before = [item.copy() for item in env.moving_obstacles]
+            obs, reward, terminated, truncated, info = env.step(0)
+            self.assertEqual(reward, -2)
+            self.assertEqual(obs[207], 100 - 4 * step)
+            self.assertEqual(terminated, step == 25)
+            self.assertFalse(truncated)
+            self.assertEqual(info, {"delivered": False, "battery_depleted": step == 25})
+        self.assertEqual(env.moving_obstacles, before)
+        self.assertEqual(env.step_count, 25)
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            env.step(3)
+        obs, info = env.reset(seed=0)
+        np.testing.assert_array_equal(obs, initial)
+        self.assertEqual(env.step_count, 0)
+        self.assertEqual(info, {"delivered": False, "battery_depleted": False})
+        self.assertFalse(env.step(3)[2])
+
+    def test_stage5_valid_move_depletion_and_timeout_priority(self):
+        env = WarehouseEnv(stage=5)
+        env.reset(seed=0)
+        env.battery = 4
+        env.step_count = 199
+        before = [item.copy() for item in env.moving_obstacles]
+        _, reward, terminated, truncated, info = env.step(3)
+        self.assertEqual(env.forklift_position, (0, 1))
+        self.assertEqual(reward, -1)
+        self.assertTrue(terminated)
+        self.assertFalse(truncated)
+        self.assertEqual(info, {"delivered": False, "battery_depleted": True})
+        self.assertEqual(env.moving_obstacles, before)
+
+    def test_stage5_timeout_with_charging(self):
+        env = WarehouseEnv(stage=5)
+        env.package_position, env.delivery_position = (0, 1), (0, 2)
+        env.forklift_position = (4, 4)
+        # A blocked wall move keeps the forklift on the charger for this limit test.
+        env.walls.add((4, 5))
+        for step in range(1, 201):
+            obs, reward, terminated, truncated, info = env.step(3)
+            self.assertEqual(reward, -2)
+            self.assertEqual(env.battery, 100)
+            self.assertFalse(terminated)
+            self.assertEqual(truncated, step == 200)
+            self.assertEqual(info, {"delivered": False, "battery_depleted": False})
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            env.step(3)
+
+    def test_stage5_seeded_sequences(self):
+        first, second = WarehouseEnv(stage=5), WarehouseEnv(stage=5)
+        left, _ = first.reset(seed=42)
+        right, _ = second.reset(seed=42)
+        np.testing.assert_array_equal(left, right)
+        for action in (0, 3, 1, 2) * 4:
+            left, right = first.step(action), second.step(action)
+            np.testing.assert_array_equal(left[0], right[0])
+            self.assertEqual(left[1:], right[1:])
+        left, _ = first.reset()
+        right, _ = second.reset()
+        np.testing.assert_array_equal(left, right)
+
+
+    def test_stage5_battery_aware_delivery_routes(self):
+        env = WarehouseEnv(stage=5)
+        for seed in (0, 7, 19, 21, 42, 4320):
+            with self.subTest(seed=seed):
+                env.reset(seed=seed)
+                route = find_moving_obstacle_route(env)
+                self.assertLessEqual(len(route), 200)
+                initial, _ = env.reset(seed=seed)
+                charges = 0
+                for step, action in enumerate(route, start=1):
+                    previous_battery = env.battery
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    if env.forklift_position == env.charging_station:
+                        self.assertEqual(env.battery, 100)
+                        charges += env.battery > previous_battery
+                    else:
+                        self.assertEqual(env.battery, previous_battery - 4)
+                    self.assertEqual(terminated, step == len(route))
+                    self.assertFalse(truncated)
+                    self.assertFalse(info["battery_depleted"])
+                    self.assertTrue(env.observation_space.contains(obs))
+                    np.testing.assert_array_equal(obs[2:6], initial[2:6])
+                    for obstacle in env.moving_obstacles:
+                        self.assertNotEqual(obstacle["position"], env.forklift_position)
+                self.assertEqual(reward, 20)
+                self.assertTrue(info["delivered"])
+                if seed == 21:
+                    self.assertGreater(len(route), 25)
+                    self.assertGreater(charges, 0)
 
 
 if __name__ == "__main__":
