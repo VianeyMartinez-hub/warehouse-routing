@@ -23,6 +23,33 @@ def find_path(start, goal, walls):
     raise AssertionError("No path to the goal.")
 
 
+def find_moving_obstacle_route(env):
+    # Search the actual step rules, including obstacle positions and directions.
+    start = (env.forklift_position, env.carrying,
+             tuple((item["position"], item["direction"]) for item in env.moving_obstacles))
+    queue = deque([(start, [])])
+    visited = {start}
+    while queue:
+        (position, carrying, obstacles), actions = queue.popleft()
+        for action in range(4):
+            env.forklift_position = position
+            env.carrying = carrying
+            env.delivered = False
+            env.step_count = len(actions)
+            env.moving_obstacles = [{"position": cell, "direction": direction}
+                                    for cell, direction in obstacles]
+            _, _, terminated, truncated, _ = env.step(action)
+            route = actions + [action]
+            if terminated:
+                return route
+            state = (env.forklift_position, env.carrying,
+                     tuple((item["position"], item["direction"]) for item in env.moving_obstacles))
+            if not truncated and state not in visited:
+                visited.add(state)
+                queue.append((state, route))
+    raise AssertionError("No delivery route found within the episode limit.")
+
+
 class TestWarehouseEnv(unittest.TestCase):
     def setUp(self):
         self.env = WarehouseEnv(stage=1)
@@ -87,7 +114,7 @@ class TestWarehouseEnv(unittest.TestCase):
         self.assertEqual(next_info, {"delivered": False})
 
     def test_unimplemented_features(self):
-        for stage in range(4, 6):
+        for stage in range(5, 6):
             with self.subTest(stage=stage):
                 with self.assertRaises(NotImplementedError):
                     WarehouseEnv(stage=stage)
@@ -515,6 +542,188 @@ class TestWarehouseEnv(unittest.TestCase):
         self.assertTrue(terminated)
         self.assertFalse(truncated)
         self.assertEqual(info, {"delivered": True})
+
+
+    def test_stage4_initial_obstacles_and_map(self):
+        env = WarehouseEnv(stage=4)
+        for seed in range(20):
+            obs, _ = env.reset(seed=seed)
+            self.assertEqual(env.moving_obstacles, [
+                {"position": (5, 2), "direction": 1},
+                {"position": (7, 7), "direction": -1},
+            ])
+            expected = np.zeros((10, 10))
+            expected[5, 2], expected[7, 7] = 4, 3
+            np.testing.assert_array_equal(obs[107:207].reshape(10, 10), expected)
+            self.assertEqual(env.walls, {(2, 3), (2, 4), (2, 5)})
+            self.assertEqual(env.forklift_position, (0, 0))
+            self.assertNotEqual(env.package_position, env.delivery_position)
+            for position in (env.package_position, env.delivery_position):
+                self.assertNotIn(position, env.walls | {(0, 0), (5, 2), (7, 7)})
+            self.assertEqual(obs.shape, (212,))
+            self.assertEqual(obs.dtype, np.float32)
+            self.assertTrue(env.observation_space.contains(obs))
+
+
+    def test_stage4_obstacles_move_after_blocked_action(self):
+        env = WarehouseEnv(stage=4)
+        env.reset(seed=0)
+        obs, reward, terminated, truncated, _ = env.step(0)
+        self.assertEqual(reward, -2)
+        self.assertEqual(env.step_count, 1)
+        self.assertEqual(env.moving_obstacles[0]["position"], (5, 3))
+        self.assertEqual(env.moving_obstacles[1]["position"], (7, 6))
+        expected = np.zeros((10, 10))
+        expected[5, 3], expected[7, 6] = 4, 3
+        np.testing.assert_array_equal(obs[107:207].reshape(10, 10), expected)
+        self.assertFalse(terminated)
+        self.assertFalse(truncated)
+
+    def test_stage4_boundary_and_wall_reversal(self):
+        for position, direction, wall, expected in (
+                ((5, 9), 1, None, (5, 8)),
+                ((5, 0), -1, None, (5, 1)),
+                ((5, 2), 1, (5, 3), (5, 1))):
+            with self.subTest(position=position, wall=wall):
+                env = WarehouseEnv(stage=4)
+                env.moving_obstacles[0] = {"position": position, "direction": direction}
+                if wall is not None:
+                    env.walls.add(wall)
+                obs, _, _, _, _ = env.step(0)
+                obstacle = env.moving_obstacles[0]
+                self.assertEqual(obstacle["position"], expected)
+                self.assertEqual(obstacle["direction"], -direction)
+                self.assertEqual(obs[107 + expected[0] * 10 + expected[1]],
+                                 4 if -direction == 1 else 3)
+
+    def test_stage4_forklift_cannot_enter_obstacle(self):
+        env = WarehouseEnv(stage=4)
+        env.forklift_position = (4, 2)
+        obs, reward, terminated, truncated, _ = env.step(1)
+        self.assertEqual(env.forklift_position, (4, 2))
+        np.testing.assert_array_equal(obs[:2], [4, 2])
+        self.assertEqual(reward, -2)
+        self.assertEqual(env.step_count, 1)
+        self.assertEqual(env.moving_obstacles[0]["position"], (5, 3))
+        self.assertFalse(terminated)
+        self.assertFalse(truncated)
+
+    def test_stage4_obstacles_avoid_forklift_after_its_move(self):
+        env = WarehouseEnv(stage=4)
+        env.forklift_position = (4, 3)
+        _, reward, _, _, _ = env.step(1)
+        self.assertEqual(reward, -1)
+        self.assertEqual(env.forklift_position, (5, 3))
+        self.assertEqual(env.moving_obstacles[0], {"position": (5, 1), "direction": -1})
+
+    def test_stage4_reversed_move_cannot_hit_forklift(self):
+        for position, direction, forklift, wall in (
+                ((5, 9), 1, (5, 8), None),
+                ((5, 2), 1, (5, 1), (5, 3)),
+                ((5, 2), 1, (5, 3), (5, 1))):
+            with self.subTest(position=position, forklift=forklift):
+                env = WarehouseEnv(stage=4)
+                env.moving_obstacles[0] = {"position": position, "direction": direction}
+                env.forklift_position = forklift
+                if wall is not None:
+                    env.walls.add(wall)
+                # The forklift's blocked action leaves it in the obstacle's path.
+                action = 3 if forklift == (5, 1) or forklift == (5, 8) else 2
+                env.step(action)
+                self.assertEqual(env.forklift_position, forklift)
+                self.assertEqual(env.moving_obstacles[0]["position"], position)
+                self.assertNotEqual(position, env.forklift_position)
+
+    def test_stage4_obstacles_can_occupy_goals(self):
+        env = WarehouseEnv(stage=4)
+        env.package_position, env.delivery_position = (5, 3), (7, 6)
+        obs, reward, terminated, truncated, info = env.step(0)
+        self.assertEqual(env.moving_obstacles[0]["position"], env.package_position)
+        self.assertEqual(env.moving_obstacles[1]["position"], env.delivery_position)
+        np.testing.assert_array_equal(obs[2:6], [5, 3, 7, 6])
+        self.assertFalse(env.carrying)
+        self.assertFalse(terminated)
+        env.step(0)
+        self.assertEqual(env.moving_obstacles[0]["position"], (5, 4))
+        self.assertEqual(env.moving_obstacles[1]["position"], (7, 5))
+
+    def test_stage4_seeded_resets_and_action_sequences(self):
+        first, second = WarehouseEnv(stage=4), WarehouseEnv(stage=4)
+        first_obs, _ = first.reset(seed=42)
+        second_obs, _ = second.reset(seed=42)
+        np.testing.assert_array_equal(first_obs, second_obs)
+        for action in [0, 3, 1, 2] * 10:
+            left, right = first.step(action), second.step(action)
+            np.testing.assert_array_equal(left[0], right[0])
+            self.assertEqual(left[1:], right[1:])
+            for obstacle in first.moving_obstacles:
+                self.assertNotEqual(obstacle["position"], first.forklift_position)
+            self.assertTrue(first.observation_space.contains(left[0]))
+        first_obs, _ = first.reset()
+        second_obs, _ = second.reset()
+        np.testing.assert_array_equal(first_obs, second_obs)
+        self.assertEqual(first.moving_obstacles[0]["position"], (5, 2))
+        self.assertEqual(first.step_count, 0)
+
+    def test_stage4_delivery_stops_obstacles_even_on_step_200(self):
+        for step_count in (0, 199):
+            with self.subTest(step_count=step_count):
+                env = WarehouseEnv(stage=4)
+                env.package_position, env.delivery_position = (0, 1), (0, 2)
+                obs, reward, terminated, _, _ = env.step(3)
+                self.assertTrue(env.carrying)
+                self.assertEqual(obs[6], 1)
+                self.assertEqual(reward, -1)
+                self.assertFalse(terminated)
+                before = [obstacle.copy() for obstacle in env.moving_obstacles]
+                env.step_count = step_count
+                obs, reward, terminated, truncated, info = env.step(3)
+                self.assertEqual(reward, 20)
+                self.assertTrue(terminated)
+                self.assertFalse(truncated)
+                self.assertEqual(info, {"delivered": True})
+                self.assertEqual(env.moving_obstacles, before)
+                self.assertEqual(obs[6], 0)
+                with self.assertRaisesRegex(RuntimeError, "reset"):
+                    env.step(0)
+
+    def test_stage4_timeout(self):
+        env = WarehouseEnv(stage=4)
+        for step in range(1, 201):
+            obs, reward, terminated, truncated, info = env.step(0)
+            self.assertEqual(reward, -2)
+            self.assertFalse(terminated)
+            self.assertEqual(truncated, step == 200)
+            self.assertTrue(env.observation_space.contains(obs))
+            self.assertEqual(info, {"delivered": False})
+            for obstacle in env.moving_obstacles:
+                self.assertNotEqual(obstacle["position"], env.forklift_position)
+        self.assertEqual(env.step_count, 200)
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            env.step(3)
+
+
+    def test_stage4_delivery_reachable_across_seeds(self):
+        env = WarehouseEnv(stage=4)
+        for seed in (0, 7, 19, 42, 4320):
+            with self.subTest(seed=seed):
+                env.reset(seed=seed)
+                route = find_moving_obstacle_route(env)
+                self.assertLessEqual(len(route), 200)
+                initial, _ = env.reset(seed=seed)
+                total_reward = 0
+                for index, action in enumerate(route):
+                    obs, reward, terminated, truncated, info = env.step(action)
+                    total_reward += reward
+                    self.assertEqual(terminated, index == len(route) - 1)
+                    self.assertFalse(truncated)
+                    self.assertTrue(env.observation_space.contains(obs))
+                    np.testing.assert_array_equal(obs[2:6], initial[2:6])
+                    for obstacle in env.moving_obstacles:
+                        self.assertNotEqual(obstacle["position"], env.forklift_position)
+                self.assertEqual(reward, 20)
+                self.assertEqual(info, {"delivered": True})
+                self.assertEqual(env.forklift_position, env.delivery_position)
 
 
 if __name__ == "__main__":
