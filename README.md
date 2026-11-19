@@ -18,7 +18,9 @@ In Stage 1, the route right four times, then down four times, completes delivery
 
 Stage 2 adds three fixed walls at `(2, 3)`, `(2, 4)`, and `(2, 5)`. Use `WarehouseEnv(stage=2)` to select it. Trying to enter a wall leaves the forklift in place, gives -2, and counts as a step. The route right four times, down once, right twice, down three times, then left twice delivers in 12 moves for a total reward of +9. The starting positions, actions, pickup, delivery, and episode limit stay the same as Stage 1. Reset restores the stage's wall layout.
 
-Stages 3-5 are not implemented yet.
+Stage 3 keeps the same walls and forklift start, but samples new package and delivery locations on each reset. Use `WarehouseEnv(stage=3)`. Both locations are chosen without replacement from non-wall cells other than `(0, 0)`. Eligible cells use row order, and sampling uses Gymnasium's seeded random generator. Every open cell in this fixed wall layout is reachable.
+
+Calling `reset(seed=42)` reproduces a layout. Further calls to `reset()` advance the generator and can produce different layouts. The observation shape, actions, rewards, and episode rules stay the same. Stages 4 and 5 are not implemented yet.
 
 ## Setup and tests
 
@@ -50,7 +52,7 @@ To run Gymnasium's API checker without rendering checks:
 python -c "from gymnasium.utils.env_checker import check_env; from warehouse_env import WarehouseEnv; check_env(WarehouseEnv(), skip_render_check=True)"
 ```
 
-Both stages have no renderer and are created directly rather than through `gymnasium.make()`.
+The environments have no renderer and are created directly rather than through `gymnasium.make()`.
 
 ## Shared interface
 
@@ -75,6 +77,8 @@ In Stage 1, both maps are empty, the battery reads 100, and battery constraints 
 
 In Stage 2, the wall map has three 1s at the fixed wall positions. The observation stays at 212 values. Moving obstacles and battery constraints remain disabled.
 
+Stage 3 uses the same wall map and updates observation values `2:4` and `4:6` with the sampled package and delivery coordinates. Moving obstacles and battery constraints remain disabled. DQN's input size and the replay transition format do not change.
+
 The action space is `Discrete(4)`: 0 = up, 1 = down, 2 = left, and 3 = right. `reset()` returns `(obs, info)`, where `info["delivered"]` starts as `False`.
 
 `step(action)` returns `(obs, reward, terminated, truncated, info)`. Actions outside the action space raise `ValueError` without changing the state or step counter.
@@ -86,6 +90,8 @@ Stages 1 and 2 use fixed positions and deterministic movement, so the same actio
 ## Tabular Q-learning
 
 `q_learning.py` uses `(row, column, carrying)` from the raw observation to index a zero-filled `(10, 10, 2, 4)` NumPy table. Use a separate table for each stage. This compact state works for the fixed layouts in Stages 1 and 2.
+
+The current Q-learning baseline is only for Stages 1 and 2. It has not been updated for Stage 3; randomized goals require package and delivery coordinates in the table's state.
 
 Training uses epsilon-greedy actions with random tie-breaking. It records delivery success, reward, steps, and both ending flags for each episode. Evaluation uses epsilon 0 and leaves the table unchanged. A terminal delivery removes future value from the update; a timeout still bootstraps.
 
@@ -153,7 +159,7 @@ python sanity_check.py cartpole   # greedy policy should average at least 100 (r
 
 ## Files
 
-- `warehouse_env.py`: Stages 1 and 2, with movement, pickup, delivery, static walls, and episode limits.
+- `warehouse_env.py`: Stages 1-3, with movement, pickup, delivery, static walls, randomized goals, and episode limits.
 - `test_warehouse_env.py`: Focused tests for the current implementation.
 - `q_learning.py`: Tabular Q-learning functions, training, and greedy evaluation.
 - `test_q_learning.py`: Tests for Q-learning updates and episode loops.
