@@ -6,8 +6,8 @@ import numpy as np
 class WarehouseEnv(gym.Env):
     def __init__(self, stage=1):
         super().__init__()
-        if stage not in (1, 2, 3, 4):
-            raise NotImplementedError("Only Stages 1-4 are implemented.")
+        if stage not in (1, 2, 3, 4, 5):
+            raise NotImplementedError("Only Stages 1-5 are implemented.")
 
         self.stage = stage
         self.grid_size = 10
@@ -35,9 +35,12 @@ class WarehouseEnv(gym.Env):
         self.carrying = False
         self.delivered = False
         self.step_count = 0
+        self.battery = 100
+        self.battery_depleted = False
+        self.charging_station = (4, 4) if self.stage == 5 else None
         self.walls = {(2, 3), (2, 4), (2, 5)} if self.stage >= 2 else set()
         self.moving_obstacles = []
-        if self.stage == 4:
+        if self.stage >= 4:
             self.moving_obstacles = [
                 {"position": (5, 2), "direction": 1},
                 {"position": (7, 7), "direction": -1},
@@ -48,13 +51,17 @@ class WarehouseEnv(gym.Env):
                      for column in range(self.grid_size)
                      if (row, column) not in self.walls
                      and (row, column) != self.forklift_position
+                     and (row, column) != self.charging_station
                      and (row, column) not in occupied]
             package_index, delivery_index = self.np_random.choice(
                 len(cells), size=2, replace=False
             )
             self.package_position = cells[package_index]
             self.delivery_position = cells[delivery_index]
-        return self._get_obs(), {"delivered": self.delivered}
+        info = {"delivered": self.delivered}
+        if self.stage == 5:
+            info["battery_depleted"] = self.battery_depleted
+        return self._get_obs(), info
 
     def _get_obs(self):
         obs = np.zeros(212, dtype=np.float32)
@@ -71,14 +78,17 @@ class WarehouseEnv(gym.Env):
         for obstacle in self.moving_obstacles:
             row, column = obstacle["position"]
             obs[107 + row * self.grid_size + column] = 4 if obstacle["direction"] == 1 else 3
-        obs[207] = 100  # Full battery; battery constraints are disabled.
-        # 208 = battery enabled, 209:211 = charger position, 211 = charger enabled.
+        obs[207] = self.battery
+        if self.stage == 5:
+            obs[208] = 1
+            obs[209:211] = self.charging_station
+            obs[211] = 1
         return obs
 
     def step(self, action):
         if not self.action_space.contains(action):
             raise ValueError("Action must be 0 (up), 1 (down), 2 (left), or 3 (right).")
-        if self.delivered or self.step_count >= self.max_steps:
+        if self.delivered or self.battery_depleted or self.step_count >= self.max_steps:
             raise RuntimeError("Episode has ended; call reset() before step().")
 
         moves = ((-1, 0), (1, 0), (0, -1), (0, 1))
@@ -88,21 +98,31 @@ class WarehouseEnv(gym.Env):
         next_column = column + column_change
         occupied = {obstacle["position"] for obstacle in self.moving_obstacles}
 
-        if (0 <= next_row < self.grid_size and 0 <= next_column < self.grid_size
-                and (next_row, next_column) not in self.walls
-                and (next_row, next_column) not in occupied):
+        can_move = (0 <= next_row < self.grid_size and 0 <= next_column < self.grid_size
+                    and (next_row, next_column) not in self.walls
+                    and (next_row, next_column) not in occupied)
+        if can_move:
             self.forklift_position = (next_row, next_column)
             reward = -1
+        else:
+            reward = -2
+
+        if self.stage == 5:
+            self.battery = max(0, self.battery - 4)
+
+        if can_move:
             if not self.carrying and self.forklift_position == self.package_position:
                 self.carrying = True
             if self.carrying and self.forklift_position == self.delivery_position:
                 self.carrying = False
                 self.delivered = True
                 reward = 20
-        else:
-            reward = -2
+        if self.stage == 5:
+            if not self.delivered and self.forklift_position == self.charging_station:
+                self.battery = 100
+            self.battery_depleted = self.battery == 0 and not self.delivered
 
-        if not self.delivered:
+        if not self.delivered and not self.battery_depleted:
             for obstacle in self.moving_obstacles:
                 row, column = obstacle["position"]
                 next_cell = (row, column + obstacle["direction"])
@@ -116,6 +136,9 @@ class WarehouseEnv(gym.Env):
                     obstacle["position"] = next_cell
 
         self.step_count += 1
-        terminated = self.delivered
+        terminated = self.delivered or self.battery_depleted
         truncated = self.step_count >= self.max_steps and not terminated
-        return self._get_obs(), reward, terminated, truncated, {"delivered": self.delivered}
+        info = {"delivered": self.delivered}
+        if self.stage == 5:
+            info["battery_depleted"] = self.battery_depleted
+        return self._get_obs(), reward, terminated, truncated, info

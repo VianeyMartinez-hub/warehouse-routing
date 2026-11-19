@@ -30,7 +30,15 @@ The moving-obstacle map describes positions and facing directions after each ste
 
 Stage 4 tests found and replayed delivery routes in 16, 15, 14, 17, and 17 steps for seeds 0, 7, 19, 42, and 4320. The search uses the actual movement rules and exists only in the tests. This checks those layouts, not every possible randomized layout or a learned policy. Short DQN/replay integration checks passed for seeds 0, 7, and 42.
 
-Stage 5 battery constraints and charging are not implemented yet.
+Stage 5 adds battery constraints and a fixed charging station at `(4, 4)`. Use `WarehouseEnv(stage=5)`. It keeps Stage 4's walls, moving obstacles, and randomized goals, but excludes the charger when sampling goals.
+
+Battery starts at 100, and every accepted action costs 4 units, including blocked moves. Ending a step on the charger restores 100 without an extra action or reward bonus. This also works while carrying a package or already on the station. Invalid action values still raise an error without consuming battery or a step.
+
+After forklift movement, battery is consumed, then pickup and delivery are checked. Delivery succeeds for +20 even on the last battery units. Otherwise, charging happens before the depletion check. If battery is still zero, the episode ends with `terminated=True`, `truncated=False`, and `info["battery_depleted"]=True`. That action keeps its normal -1 or -2 reward and is not a successful delivery. Obstacles do not move again after delivery or battery failure. Call `reset()` before another action. On nonterminal steps, obstacles move before checking the 200-step limit.
+
+Stage 5 includes `info["battery_depleted"]` on reset and every step; it is false unless battery failure ends the episode. Stages 1-4 keep their existing info format and disabled battery behavior.
+
+Test-only battery-aware search found and replayed deliveries in 15, 16, 12, 28, 17, and 15 steps for seeds 0, 7, 19, 21, 42, and 4320. Seed 21 required charging and completed with one charger visit. All six sampled layouts finished within 200 steps; this does not establish feasibility for every layout or trained-agent performance. Short DQN/replay checks passed for delivery, battery failure, and timeout transitions using seeds 0, 7, and 21.
 
 ## Setup and tests
 
@@ -91,6 +99,8 @@ Stage 3 uses the same wall map and updates observation values `2:4` and `4:6` wi
 
 Stage 4 fills the existing moving-obstacle map at `107:207`. The observation remains 212 `float32` values, with the same four actions and replay transition format. Battery constraints remain disabled.
 
+Stage 5 uses `207` for current battery, `208` for the enabled battery flag, `209:211` for charger coordinates `(4, 4)`, and `211` for the enabled charger flag. Reset sets these values to `[100, 1, 4, 4, 1]`. The observation shape, four actions, and replay transition format stay unchanged. Both delivery and battery failure are terminal; a time-limit cutoff is truncated.
+
 The action space is `Discrete(4)`: 0 = up, 1 = down, 2 = left, and 3 = right. `reset()` returns `(obs, info)`, where `info["delivered"]` starts as `False`.
 
 `step(action)` returns `(obs, reward, terminated, truncated, info)`. Actions outside the action space raise `ValueError` without changing the state or step counter.
@@ -103,7 +113,7 @@ Stages 1 and 2 use fixed positions and deterministic movement, so the same actio
 
 `q_learning.py` uses `(row, column, carrying)` from the raw observation to index a zero-filled `(10, 10, 2, 4)` NumPy table. Use a separate table for each stage. This compact state works for the fixed layouts in Stages 1 and 2.
 
-The current Q-learning baseline is only for Stages 1 and 2. It has not been updated for Stages 3 and 4; randomized goals require package and delivery coordinates, and moving obstacles require their positions and directions in the table's state.
+The current Q-learning baseline is only for Stages 1 and 2. It has not been updated for Stages 3-5; randomized goals require package and delivery coordinates, moving obstacles require their positions and directions, and Stage 5 also requires battery information in the table's state.
 
 Training uses epsilon-greedy actions with random tie-breaking. It records delivery success, reward, steps, and both ending flags for each episode. Evaluation uses epsilon 0 and leaves the table unchanged. A terminal delivery removes future value from the update; a timeout still bootstraps.
 
@@ -171,7 +181,7 @@ python sanity_check.py cartpole   # greedy policy should average at least 100 (r
 
 ## Files
 
-- `warehouse_env.py`: Stages 1-4, with movement, pickup, delivery, static walls, randomized goals, moving obstacles, and episode limits.
+- `warehouse_env.py`: Stages 1-5, including static walls, randomized goals, moving obstacles, battery constraints, and automatic charging.
 - `test_warehouse_env.py`: Focused tests for the current implementation.
 - `q_learning.py`: Tabular Q-learning functions, training, and greedy evaluation.
 - `test_q_learning.py`: Tests for Q-learning updates and episode loops.
