@@ -4,6 +4,9 @@ from unittest.mock import patch
 import numpy as np
 
 from q_learning import get_state, initialize_q_table, choose_action, update_q_value, train, evaluate
+from q_learning import (get_stage5_state, initialize_sparse_q_table, get_sparse_q_values,
+                        choose_sparse_action, update_sparse_q_value)
+from q_learning import stage5_epsilon, train_stage5, evaluate_stage5
 from warehouse_env import WarehouseEnv
 
 
@@ -206,6 +209,326 @@ class TestQLearning(unittest.TestCase):
                     train(WarehouseEnv(), episodes=episodes)
                 with self.assertRaises(ValueError):
                     evaluate(WarehouseEnv(), initialize_q_table(), episodes=episodes)
+
+
+class TestSparseQLearning(unittest.TestCase):
+    def setUp(self):
+        self.env = WarehouseEnv(stage=5)
+        self.obs, _ = self.env.reset(seed=0)
+        self.state = get_stage5_state(self.obs)
+        self.table = initialize_sparse_q_table()
+
+    def test_stage5_state_extraction(self):
+        expected = (0, 0, *self.env.package_position, *self.env.delivery_position,
+                    0, 100, ((5, 2, 4), (7, 7, 3)))
+        self.assertEqual(self.state, expected)
+        self.assertTrue(all(type(value) is int for value in self.state[:8]))
+        self.assertIsInstance(hash(self.state), int)
+        self.assertEqual(self.obs.shape, (212,))
+        self.assertEqual(self.obs.dtype, np.float32)
+
+    def test_exact_battery_and_goal_fields(self):
+        for index in (0, 1, 2, 3, 4, 5, 6):
+            with self.subTest(index=index):
+                changed = self.obs.copy()
+                changed[index] += 1
+                self.assertNotEqual(get_stage5_state(changed), self.state)
+        for battery in (0, 4, 96, 100):
+            changed = self.obs.copy()
+            changed[207] = battery
+            self.assertEqual(get_stage5_state(changed)[7], battery)
+
+    def test_obstacles_are_sorted_and_keep_directions(self):
+        first, second = self.obs.copy(), self.obs.copy()
+        first[107:207] = 0
+        second[107:207] = 0
+        obstacles = ((7, 3, 4), (5, 9, 3))
+        for row, column, direction in obstacles:
+            first[107 + row * 10 + column] = direction
+        for row, column, direction in reversed(obstacles):
+            second[107 + row * 10 + column] = direction
+        self.assertEqual(get_stage5_state(first), get_stage5_state(second))
+        self.assertEqual(get_stage5_state(first)[8], ((5, 9, 3), (7, 3, 4)))
+        second[107 + 5 * 10 + 9] = 4
+        self.assertNotEqual(get_stage5_state(first), get_stage5_state(second))
+
+    def test_sparse_storage_starts_empty_and_creates_independent_values(self):
+        self.assertEqual(self.table, {})
+        missing = get_sparse_q_values(self.state, self.table)
+        np.testing.assert_array_equal(missing, np.zeros(4))
+        missing[0] = 10
+        self.assertEqual(self.table, {})
+        values = get_sparse_q_values(self.state, self.table, create=True)
+        self.assertEqual(values.shape, (4,))
+        np.testing.assert_array_equal(values, np.zeros(4))
+        self.assertIs(values, get_sparse_q_values(self.state, self.table, create=True))
+        next_obs, _, _, _, _ = self.env.step(3)
+        next_state = get_stage5_state(next_obs)
+        other = get_sparse_q_values(next_state, self.table, create=True)
+        values[0] = 5
+        self.assertEqual(other[0], 0)
+        self.assertEqual(len(self.table), 2)
+
+    def test_action_selection_does_not_add_or_change_entries(self):
+        values = get_sparse_q_values(self.state, self.table, create=True)
+        values[:] = [1, 4, 2, 0]
+        before = values.copy()
+        next_obs, _, _, _, _ = self.env.step(3)
+        missing_state = get_stage5_state(next_obs)
+        rng = np.random.default_rng(0)
+        for _ in range(20):
+            self.assertEqual(choose_sparse_action(self.state, self.table, rng, epsilon=0), 1)
+            action = choose_sparse_action(missing_state, self.table, rng, epsilon=0)
+            self.assertTrue(self.env.action_space.contains(action))
+        self.assertEqual(set(self.table), {self.state})
+        np.testing.assert_array_equal(values, before)
+
+    def test_sparse_exploration_and_ties_are_reproducible(self):
+        for epsilon in (0, 0.2, 1):
+            with self.subTest(epsilon=epsilon):
+                first_rng, second_rng = np.random.default_rng(42), np.random.default_rng(42)
+                first = [choose_sparse_action(self.state, self.table, first_rng, epsilon)
+                         for _ in range(100)]
+                second = [choose_sparse_action(self.state, self.table, second_rng, epsilon)
+                          for _ in range(100)]
+                self.assertEqual(first, second)
+                self.assertEqual(set(first), {0, 1, 2, 3})
+        self.assertEqual(self.table, {})
+        get_sparse_q_values(self.state, self.table, create=True)[:] = [5, -1, 5, 0]
+        rng = np.random.default_rng(0)
+        actions = [choose_sparse_action(self.state, self.table, rng, epsilon=0) for _ in range(100)]
+        self.assertEqual(set(actions), {0, 2})
+
+    def test_sparse_q_update(self):
+        next_obs, _, _, _, _ = self.env.step(3)
+        next_state = get_stage5_state(next_obs)
+        get_sparse_q_values(self.state, self.table, create=True)[3] = 2
+        get_sparse_q_values(next_state, self.table, create=True)[:] = [1, 4, 2, 0]
+        value = update_sparse_q_value(self.table, self.state, 3, 1, next_state,
+                                      False, alpha=0.5, gamma=0.9)
+        self.assertAlmostEqual(value, 3.3)
+        self.assertEqual(self.table[self.state][0], 0)
+        np.testing.assert_array_equal(self.table[next_state], [1, 4, 2, 0])
+
+    def test_updates_only_create_current_state_when_needed(self):
+        next_obs, _, _, _, _ = self.env.step(3)
+        next_state = get_stage5_state(next_obs)
+        value = update_sparse_q_value(self.table, self.state, 3, -1, next_state, False)
+        self.assertAlmostEqual(value, -0.1)
+        self.assertEqual(set(self.table), {self.state})
+        update_sparse_q_value(self.table, self.state, 3, -1, next_state, False)
+        self.assertEqual(set(self.table), {self.state})
+        update_sparse_q_value(self.table, next_state, 0, -2, self.state, False)
+        self.assertEqual(len(self.table), 2)
+        self.assertTrue(all(values.shape == (4,) for values in self.table.values()))
+
+    def test_real_delivery_and_depletion_have_no_future_value(self):
+        for outcome in ("delivery", "depletion"):
+            with self.subTest(outcome=outcome):
+                self.env.reset(seed=0)
+                if outcome == "delivery":
+                    self.env.forklift_position = (0, 1)
+                    self.env.delivery_position = (0, 2)
+                    self.env.carrying = True
+                    action, expected_reward = 3, 20
+                else:
+                    self.env.battery = 4
+                    action, expected_reward = 0, -2
+                state = get_stage5_state(self.env._get_obs())
+                obs, reward, terminated, truncated, info = self.env.step(action)
+                next_state = get_stage5_state(obs)
+                table = initialize_sparse_q_table()
+                get_sparse_q_values(next_state, table, create=True)[:] = 100
+                self.assertTrue(terminated)
+                self.assertFalse(truncated)
+                self.assertEqual(reward, expected_reward)
+                value = update_sparse_q_value(table, state, action, reward, next_state,
+                                              terminated, truncated)
+                self.assertAlmostEqual(value, 0.1 * expected_reward)
+
+    def test_real_timeout_still_bootstraps(self):
+        self.env.max_steps = 1
+        obs, reward, terminated, truncated, _ = self.env.step(3)
+        next_state = get_stage5_state(obs)
+        get_sparse_q_values(self.state, self.table, create=True)[3] = 2
+        get_sparse_q_values(next_state, self.table, create=True)[0] = 10
+        self.assertFalse(terminated)
+        self.assertTrue(truncated)
+        value = update_sparse_q_value(self.table, self.state, 3, reward, next_state,
+                                      terminated, truncated)
+        self.assertAlmostEqual(value, 2.69)
+
+    def test_invalid_sparse_parameters(self):
+        rng = np.random.default_rng(0)
+        for epsilon in (-0.1, 1.1):
+            with self.assertRaises(ValueError):
+                choose_sparse_action(self.state, self.table, rng, epsilon)
+        for alpha, gamma in ((-0.1, 0.99), (0.1, 1.1)):
+            with self.assertRaises(ValueError):
+                update_sparse_q_value(self.table, self.state, 0, -2, self.state,
+                                      False, alpha=alpha, gamma=gamma)
+        self.assertEqual(self.table, {})
+
+
+class TestStage5Loops(unittest.TestCase):
+    def test_epsilon_schedule(self):
+        values = [stage5_epsilon(step, decay_steps=10) for step in range(30)]
+        self.assertEqual(values[0], 1)
+        self.assertAlmostEqual(values[5], 0.525)
+        self.assertAlmostEqual(values[10], 0.05)
+        self.assertTrue(all(a >= b for a, b in zip(values, values[1:])))
+        self.assertTrue(all(value >= 0.05 for value in values))
+
+    def test_training_updates_table_and_counts_steps(self):
+        with patch("q_learning.choose_sparse_action", wraps=choose_sparse_action) as choose:
+            table, summary = train_stage5(episodes=3, seed=0, epsilon_decay_steps=10)
+        self.assertTrue(any(np.any(values != 0) for values in table.values()))
+        self.assertEqual(summary["q_table_states"], len(table))
+        self.assertEqual(summary["environment_steps"], choose.call_count)
+        self.assertEqual(summary["environment_steps"], sum(r["steps"] for r in summary["episodes"]))
+        epsilons = [call.args[3] for call in choose.call_args_list]
+        self.assertEqual(epsilons[0], 1)
+        self.assertTrue(all(a >= b for a, b in zip(epsilons, epsilons[1:])))
+        self.assertEqual(summary["final_epsilon"], 0.05)
+        for record in summary["episodes"]:
+            self.assertTrue(record["terminated"] or record["truncated"])
+            self.assertLessEqual(record["steps"], 200)
+        counts = [r["q_table_states"] for r in summary["episodes"]]
+        self.assertEqual(counts, sorted(counts))
+
+    def test_training_seeds_once_and_varies_layouts(self):
+        env = WarehouseEnv(stage=5)
+        original_reset = env.reset
+        seeds, layouts = [], []
+
+        def reset(*, seed=None):
+            seeds.append(seed)
+            result = original_reset(seed=seed)
+            layouts.append(tuple(result[0][2:6]))
+            return result
+
+        with patch("q_learning.WarehouseEnv", return_value=env):
+            with patch.object(env, "reset", side_effect=reset):
+                train_stage5(episodes=4, seed=7)
+        self.assertEqual(seeds, [7, None, None, None])
+        self.assertGreater(len(set(layouts)), 1)
+
+    def test_training_is_reproducible_and_seeds_can_differ(self):
+        first, first_summary = train_stage5(episodes=3, seed=7)
+        second, second_summary = train_stage5(episodes=3, seed=7)
+        self.assertEqual(first_summary, second_summary)
+        self.assertEqual(set(first), set(second))
+        for state in first:
+            np.testing.assert_array_equal(first[state], second[state])
+        different, _ = train_stage5(episodes=3, seed=42)
+        self.assertNotEqual(set(first), set(different))
+
+    def test_training_and_evaluation_outcome_metrics(self):
+        for training in (True, False):
+            with self.subTest(training=training):
+                env = WarehouseEnv(stage=5)
+                original_reset = env.reset
+                episode = 0
+
+                def reset(*, seed=None):
+                    nonlocal episode
+                    original_reset(seed=seed)
+                    env.package_position, env.delivery_position = (0, 1), (0, 2)
+                    env.max_steps = 1 if episode == 2 else 200
+                    episode += 1
+                    return env._get_obs(), {"delivered": False, "battery_depleted": False}
+
+                with patch("q_learning.WarehouseEnv", return_value=env):
+                    with patch.object(env, "reset", side_effect=reset):
+                        # Delivery in 2 moves, depletion in 25, then a 1-step timeout.
+                        with patch("q_learning.choose_sparse_action", side_effect=[3, 3] + [0] * 26):
+                            if training:
+                                with patch("q_learning.update_sparse_q_value", wraps=update_sparse_q_value) as update:
+                                    _, summary = train_stage5(episodes=3)
+                                endings = [(call.args[5], call.args[6]) for call in update.call_args_list]
+                                self.assertEqual(endings.count((True, False)), 2)
+                                self.assertEqual(endings.count((False, True)), 1)
+                            else:
+                                summary = evaluate_stage5({}, [10000, 10001, 10002])
+                self.assertEqual(summary["deliveries"], 1)
+                self.assertEqual(summary["battery_failures"], 1)
+                self.assertEqual(summary["timeouts"], 1)
+                self.assertEqual(summary["environment_steps"], 28)
+                self.assertAlmostEqual(summary["success_rate"], 1 / 3)
+                self.assertEqual(summary["average_reward"], -11)
+                self.assertAlmostEqual(summary["average_steps"], 28 / 3)
+                self.assertEqual(summary["steps_per_successful_delivery"], 2)
+
+    def test_charging_counts_arrivals_not_staying(self):
+        for training in (True, False):
+            with self.subTest(training=training):
+                env = WarehouseEnv(stage=5)
+                original_reset = env.reset
+
+                def reset(*, seed=None):
+                    original_reset(seed=seed)
+                    env.package_position, env.delivery_position = (0, 1), (0, 2)
+                    env.walls.add((4, 5))
+                    env.max_steps = 11
+                    return env._get_obs(), {"delivered": False, "battery_depleted": False}
+
+                route = [1] * 4 + [3] * 4 + [3, 2, 3]
+                with patch("q_learning.WarehouseEnv", return_value=env):
+                    with patch.object(env, "reset", side_effect=reset):
+                        with patch("q_learning.choose_sparse_action", side_effect=route):
+                            if training:
+                                _, summary = train_stage5(episodes=1)
+                            else:
+                                summary = evaluate_stage5({}, [10000])
+                self.assertEqual(summary["charging_visits"], 2)
+                self.assertEqual(summary["episodes"][0]["charging_visits"], 2)
+                self.assertEqual(summary["environment_steps"], 11)
+                self.assertEqual(summary["average_reward"], -12)
+                self.assertEqual(summary["timeouts"], 1)
+
+    def test_evaluation_is_read_only_greedy_and_counts_unseen_states(self):
+        env = WarehouseEnv(stage=5)
+        obs, _ = env.reset(seed=10000)
+        state = get_stage5_state(obs)
+        table = {state: np.array([0., 1., 2., 3.])}
+        before = {key: values.copy() for key, values in table.items()}
+        with patch("q_learning.choose_sparse_action", wraps=choose_sparse_action) as choose:
+            summary = evaluate_stage5(table, [10000, 10001], seed=42)
+        self.assertTrue(all(call.kwargs["epsilon"] == 0 for call in choose.call_args_list))
+        self.assertEqual(set(table), set(before))
+        np.testing.assert_array_equal(table[state], before[state])
+        unseen = sum(call.args[0] not in table for call in choose.call_args_list)
+        self.assertGreater(unseen, 0)
+        self.assertLess(unseen, choose.call_count)
+        self.assertAlmostEqual(summary["unseen_state_fraction"], unseen / choose.call_count)
+        self.assertEqual(summary["evaluation_seeds"], (10000, 10001))
+
+    def test_evaluation_seeds_and_ties_are_reproducible(self):
+        first = evaluate_stage5({}, [10000, 10001], seed=42)
+        second = evaluate_stage5({}, [10000, 10001], seed=42)
+        self.assertEqual(first, second)
+        self.assertEqual(first["unseen_state_fraction"], 1)
+        self.assertEqual(first["q_table_states"], 0)
+
+    def test_no_success_has_no_successful_step_average(self):
+        with patch("q_learning.choose_sparse_action", return_value=0):
+            summary = evaluate_stage5({}, [10000])
+        self.assertEqual(summary["deliveries"], 0)
+        self.assertEqual(summary["battery_failures"], 1)
+        self.assertEqual(summary["average_steps"], 25)
+        self.assertIsNone(summary["steps_per_successful_delivery"])
+
+    def test_invalid_stage5_loop_settings(self):
+        for episodes in (0, -1, 1.5, True):
+            with self.assertRaises(ValueError):
+                train_stage5(episodes)
+        for decay in (0, -1, 1.5):
+            with self.assertRaises(ValueError):
+                train_stage5(1, epsilon_decay_steps=decay)
+        with self.assertRaises(ValueError):
+            train_stage5(1, alpha=-0.1)
+        with self.assertRaises(ValueError):
+            evaluate_stage5({}, [])
 
 
 if __name__ == "__main__":
