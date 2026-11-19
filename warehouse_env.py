@@ -6,8 +6,8 @@ import numpy as np
 class WarehouseEnv(gym.Env):
     def __init__(self, stage=1):
         super().__init__()
-        if stage not in (1, 2, 3):
-            raise NotImplementedError("Only Stages 1, 2, and 3 are implemented.")
+        if stage not in (1, 2, 3, 4):
+            raise NotImplementedError("Only Stages 1-4 are implemented.")
 
         self.stage = stage
         self.grid_size = 10
@@ -36,11 +36,19 @@ class WarehouseEnv(gym.Env):
         self.delivered = False
         self.step_count = 0
         self.walls = {(2, 3), (2, 4), (2, 5)} if self.stage >= 2 else set()
-        if self.stage == 3:
+        self.moving_obstacles = []
+        if self.stage == 4:
+            self.moving_obstacles = [
+                {"position": (5, 2), "direction": 1},
+                {"position": (7, 7), "direction": -1},
+            ]
+        if self.stage >= 3:
+            occupied = {obstacle["position"] for obstacle in self.moving_obstacles}
             cells = [(row, column) for row in range(self.grid_size)
                      for column in range(self.grid_size)
                      if (row, column) not in self.walls
-                     and (row, column) != self.forklift_position]
+                     and (row, column) != self.forklift_position
+                     and (row, column) not in occupied]
             package_index, delivery_index = self.np_random.choice(
                 len(cells), size=2, replace=False
             )
@@ -58,9 +66,11 @@ class WarehouseEnv(gym.Env):
         for row, column in self.walls:
             obs[7 + row * self.grid_size + column] = 1
 
-        # Reserve 107:207 for moving obstacles.
         # Moving obstacles: 0 = empty, 1 = up, 2 = down, 3 = left, 4 = right, 5 = stopped.
         # Both maps use row order: cell index = row * 10 + column.
+        for obstacle in self.moving_obstacles:
+            row, column = obstacle["position"]
+            obs[107 + row * self.grid_size + column] = 4 if obstacle["direction"] == 1 else 3
         obs[207] = 100  # Full battery; battery constraints are disabled.
         # 208 = battery enabled, 209:211 = charger position, 211 = charger enabled.
         return obs
@@ -76,9 +86,11 @@ class WarehouseEnv(gym.Env):
         row, column = self.forklift_position
         next_row = row + row_change
         next_column = column + column_change
+        occupied = {obstacle["position"] for obstacle in self.moving_obstacles}
 
         if (0 <= next_row < self.grid_size and 0 <= next_column < self.grid_size
-                and (next_row, next_column) not in self.walls):
+                and (next_row, next_column) not in self.walls
+                and (next_row, next_column) not in occupied):
             self.forklift_position = (next_row, next_column)
             reward = -1
             if not self.carrying and self.forklift_position == self.package_position:
@@ -89,6 +101,19 @@ class WarehouseEnv(gym.Env):
                 reward = 20
         else:
             reward = -2
+
+        if not self.delivered:
+            for obstacle in self.moving_obstacles:
+                row, column = obstacle["position"]
+                next_cell = (row, column + obstacle["direction"])
+                if (not 0 <= next_cell[1] < self.grid_size
+                        or next_cell in self.walls or next_cell == self.forklift_position):
+                    obstacle["direction"] *= -1
+                    next_cell = (row, column + obstacle["direction"])
+                # Check the reversed move too, so obstacles cannot hit the forklift.
+                if (0 <= next_cell[1] < self.grid_size
+                        and next_cell not in self.walls and next_cell != self.forklift_position):
+                    obstacle["position"] = next_cell
 
         self.step_count += 1
         terminated = self.delivered

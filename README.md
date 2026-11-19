@@ -20,7 +20,17 @@ Stage 2 adds three fixed walls at `(2, 3)`, `(2, 4)`, and `(2, 5)`. Use `Warehou
 
 Stage 3 keeps the same walls and forklift start, but samples new package and delivery locations on each reset. Use `WarehouseEnv(stage=3)`. Both locations are chosen without replacement from non-wall cells other than `(0, 0)`. Eligible cells use row order, and sampling uses Gymnasium's seeded random generator. Every open cell in this fixed wall layout is reachable.
 
-Calling `reset(seed=42)` reproduces a layout. Further calls to `reset()` advance the generator and can produce different layouts. The observation shape, actions, rewards, and episode rules stay the same. Stages 4 and 5 are not implemented yet.
+Calling `reset(seed=42)` reproduces a layout. Further calls to `reset()` advance the generator and can produce different layouts. The observation shape, actions, rewards, and episode rules stay the same.
+
+Stage 4 adds two horizontal moving obstacles. Use `WarehouseEnv(stage=4)`. One starts at `(5, 2)` facing right, and the other starts at `(7, 7)` facing left. Their starting cells are excluded when sampling package and delivery locations. Obstacles can pass over goal cells later without moving or collecting the package.
+
+The forklift acts first. Trying to enter a currently occupied obstacle cell gives -2 and leaves the forklift in place. After pickup and delivery checks, each obstacle moves one cell. At a wall, boundary, or the forklift, it reverses and tries the opposite direction. If that cell is also blocked, it stays in place. Neither attempt can move an obstacle into the forklift. Obstacle movement has no extra reward penalty. Blocked forklift moves still advance the patrols and step counter. Successful delivery gives +20 and ends the episode before obstacles move again.
+
+The moving-obstacle map describes positions and facing directions after each step: 3 means left and 4 means right. There is no hidden patrol timer. Reset restores both patrols, and seeded reset/action sequences are reproducible.
+
+Stage 4 tests found and replayed delivery routes in 16, 15, 14, 17, and 17 steps for seeds 0, 7, 19, 42, and 4320. The search uses the actual movement rules and exists only in the tests. This checks those layouts, not every possible randomized layout or a learned policy. Short DQN/replay integration checks passed for seeds 0, 7, and 42.
+
+Stage 5 battery constraints and charging are not implemented yet.
 
 ## Setup and tests
 
@@ -71,13 +81,15 @@ The observation is a NumPy array with 212 values and dtype `float32`. Coordinate
 | `209:211` | Charging station position |
 | `211` | Charging station enabled: 0 or 1 |
 
-Map cells use row order: `row * 10 + column`. Moving obstacle codes are 0 = empty, 1 = up, 2 = down, 3 = left, 4 = right, and 5 = stopped. The number of moving obstacles is still undecided.
+Map cells use row order: `row * 10 + column`. Moving obstacle codes are 0 = empty, 1 = up, 2 = down, 3 = left, 4 = right, and 5 = stopped. Stage 4 uses two obstacles and only the left/right codes. An obstacle blocked in both directions keeps its reversed facing direction in the map even while staying in place.
 
 In Stage 1, both maps are empty, the battery reads 100, and battery constraints and the charger are disabled. Charger coordinates are placeholders while the charger is disabled.
 
 In Stage 2, the wall map has three 1s at the fixed wall positions. The observation stays at 212 values. Moving obstacles and battery constraints remain disabled.
 
 Stage 3 uses the same wall map and updates observation values `2:4` and `4:6` with the sampled package and delivery coordinates. Moving obstacles and battery constraints remain disabled. DQN's input size and the replay transition format do not change.
+
+Stage 4 fills the existing moving-obstacle map at `107:207`. The observation remains 212 `float32` values, with the same four actions and replay transition format. Battery constraints remain disabled.
 
 The action space is `Discrete(4)`: 0 = up, 1 = down, 2 = left, and 3 = right. `reset()` returns `(obs, info)`, where `info["delivered"]` starts as `False`.
 
@@ -91,7 +103,7 @@ Stages 1 and 2 use fixed positions and deterministic movement, so the same actio
 
 `q_learning.py` uses `(row, column, carrying)` from the raw observation to index a zero-filled `(10, 10, 2, 4)` NumPy table. Use a separate table for each stage. This compact state works for the fixed layouts in Stages 1 and 2.
 
-The current Q-learning baseline is only for Stages 1 and 2. It has not been updated for Stage 3; randomized goals require package and delivery coordinates in the table's state.
+The current Q-learning baseline is only for Stages 1 and 2. It has not been updated for Stages 3 and 4; randomized goals require package and delivery coordinates, and moving obstacles require their positions and directions in the table's state.
 
 Training uses epsilon-greedy actions with random tie-breaking. It records delivery success, reward, steps, and both ending flags for each episode. Evaluation uses epsilon 0 and leaves the table unchanged. A terminal delivery removes future value from the update; a timeout still bootstraps.
 
@@ -159,7 +171,7 @@ python sanity_check.py cartpole   # greedy policy should average at least 100 (r
 
 ## Files
 
-- `warehouse_env.py`: Stages 1-3, with movement, pickup, delivery, static walls, randomized goals, and episode limits.
+- `warehouse_env.py`: Stages 1-4, with movement, pickup, delivery, static walls, randomized goals, moving obstacles, and episode limits.
 - `test_warehouse_env.py`: Focused tests for the current implementation.
 - `q_learning.py`: Tabular Q-learning functions, training, and greedy evaluation.
 - `test_q_learning.py`: Tests for Q-learning updates and episode loops.
