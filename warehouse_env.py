@@ -6,8 +6,8 @@ import numpy as np
 class WarehouseEnv(gym.Env):
     def __init__(self, stage=1):
         super().__init__()
-        if stage not in (1, 2):
-            raise NotImplementedError("Only Stages 1 and 2 are implemented.")
+        if stage not in (1, 2, 3):
+            raise NotImplementedError("Only Stages 1, 2, and 3 are implemented.")
 
         self.stage = stage
         self.grid_size = 10
@@ -35,7 +35,17 @@ class WarehouseEnv(gym.Env):
         self.carrying = False
         self.delivered = False
         self.step_count = 0
-        self.walls = {(2, 3), (2, 4), (2, 5)} if self.stage == 2 else set()
+        self.walls = {(2, 3), (2, 4), (2, 5)} if self.stage >= 2 else set()
+        if self.stage == 3:
+            cells = [(row, column) for row in range(self.grid_size)
+                     for column in range(self.grid_size)
+                     if (row, column) not in self.walls
+                     and (row, column) != self.forklift_position]
+            package_index, delivery_index = self.np_random.choice(
+                len(cells), size=2, replace=False
+            )
+            self.package_position = cells[package_index]
+            self.delivery_position = cells[delivery_index]
         return self._get_obs(), {"delivered": self.delivered}
 
     def _get_obs(self):
