@@ -531,5 +531,180 @@ class TestStage5Loops(unittest.TestCase):
             evaluate_stage5({}, [])
 
 
+class TestStage5StepBudget(unittest.TestCase):
+    def test_exact_budgets_and_partial_accounting(self):
+        for budget in (1, 5, 25, 26, 51):
+            with self.subTest(budget=budget):
+                env = WarehouseEnv(stage=5)
+                with patch("q_learning.WarehouseEnv", return_value=env):
+                    with patch.object(env, "step", wraps=env.step) as step:
+                        with patch("q_learning.choose_sparse_action", return_value=0):
+                            _, summary = train_stage5(max_environment_steps=budget)
+                self.assertEqual(step.call_count, budget)
+                self.assertEqual(summary["environment_steps"], budget)
+                self.assertEqual(summary["requested_environment_steps"], budget)
+                self.assertEqual(summary["stop_reason"], "step_budget")
+                self.assertEqual(summary["completed_episodes"], budget // 25)
+                self.assertEqual(summary["partial_episodes"], int(budget % 25 != 0))
+                self.assertEqual(summary["battery_failures"], budget // 25)
+                self.assertEqual(summary["deliveries"], 0)
+                self.assertEqual(summary["timeouts"], 0)
+                self.assertEqual(sum(r["steps"] for r in summary["episodes"]), budget)
+                if budget % 25:
+                    partial = summary["episodes"][-1]
+                    self.assertTrue(partial["partial"])
+                    self.assertFalse(partial["terminated"])
+                    self.assertFalse(partial["truncated"])
+                    self.assertFalse(partial["delivered"])
+                    self.assertFalse(partial["battery_depleted"])
+                    self.assertEqual(partial["steps"], budget % 25)
+                if budget < 25:
+                    self.assertIsNone(summary["success_rate"])
+                    self.assertIsNone(summary["average_reward"])
+                    self.assertIsNone(summary["average_steps"])
+                else:
+                    self.assertEqual(summary["average_steps"], 25)
+                    self.assertEqual(summary["average_reward"], -50)
+
+    def test_partial_last_update_still_bootstraps(self):
+        env = WarehouseEnv(stage=5)
+        obs, _ = env.reset(seed=0)
+        state = get_stage5_state(obs)
+        obs, _, _, _, _ = env.step(0)
+        next_state = get_stage5_state(obs)
+        table = {next_state: np.full(4, 10.)}
+        with patch("q_learning.WarehouseEnv", return_value=env):
+            with patch("q_learning.initialize_sparse_q_table", return_value=table):
+                with patch("q_learning.choose_sparse_action", return_value=0):
+                    _, summary = train_stage5(max_environment_steps=1)
+        self.assertAlmostEqual(table[state][0], 0.79)
+        self.assertTrue(summary["episodes"][0]["partial"])
+        # The environment itself is still active after the training cutoff.
+        self.assertFalse(env.step(3)[2])
+
+    def test_delivery_on_budget_boundary_is_complete(self):
+        env = WarehouseEnv(stage=5)
+        original_reset = env.reset
+
+        def reset(*, seed=None):
+            original_reset(seed=seed)
+            env.package_position, env.delivery_position = (0, 1), (0, 2)
+            return env._get_obs(), {"delivered": False, "battery_depleted": False}
+
+        with patch("q_learning.WarehouseEnv", return_value=env):
+            with patch.object(env, "reset", side_effect=reset):
+                with patch("q_learning.choose_sparse_action", return_value=3):
+                    _, summary = train_stage5(max_environment_steps=2)
+        self.assertEqual(summary["environment_steps"], 2)
+        self.assertEqual(summary["deliveries"], 1)
+        self.assertEqual(summary["partial_episodes"], 0)
+        self.assertEqual(summary["success_rate"], 1)
+        self.assertEqual(summary["average_reward"], 19)
+
+    def test_timeout_on_budget_boundary_is_complete(self):
+        env = WarehouseEnv(stage=5)
+        env.max_steps = 2
+        with patch("q_learning.WarehouseEnv", return_value=env):
+            with patch("q_learning.choose_sparse_action", return_value=0):
+                _, summary = train_stage5(max_environment_steps=2)
+        self.assertEqual(summary["timeouts"], 1)
+        self.assertEqual(summary["partial_episodes"], 0)
+        self.assertTrue(summary["episodes"][0]["truncated"])
+
+    def test_episode_mode_and_epsilon_updates_are_preserved(self):
+        with patch("q_learning.choose_sparse_action", return_value=0):
+            episode_table, episodes = train_stage5(episodes=2, seed=7)
+            budget_table, budget = train_stage5(max_environment_steps=50, seed=7)
+        self.assertEqual(episodes["episodes"], budget["episodes"])
+        self.assertEqual(set(episode_table), set(budget_table))
+        for state in episode_table:
+            np.testing.assert_array_equal(episode_table[state], budget_table[state])
+        self.assertEqual(episodes["stop_reason"], "episode_limit")
+        with patch("q_learning.choose_sparse_action", wraps=choose_sparse_action) as choose:
+            _, summary = train_stage5(max_environment_steps=15, epsilon_decay_steps=10)
+        expected = [stage5_epsilon(step, 10) for step in range(15)]
+        self.assertEqual([call.args[3] for call in choose.call_args_list], expected)
+        self.assertEqual(summary["final_epsilon"], 0.05)
+
+    def test_budget_reproducibility_and_read_only_evaluation(self):
+        first, first_summary = train_stage5(max_environment_steps=36, seed=7)
+        second, second_summary = train_stage5(max_environment_steps=36, seed=7)
+        self.assertEqual(first_summary, second_summary)
+        self.assertEqual(set(first), set(second))
+        for state in first:
+            np.testing.assert_array_equal(first[state], second[state])
+        before = {key: values.copy() for key, values in first.items()}
+        evaluate_stage5(first, [10000, 10001], seed=0)
+        self.assertEqual(set(first), set(before))
+        for state in first:
+            np.testing.assert_array_equal(first[state], before[state])
+
+    def test_invalid_budget_settings(self):
+        for budget in (0, -1, 1.5, True):
+            with self.assertRaises(ValueError):
+                train_stage5(max_environment_steps=budget)
+        with self.assertRaises(ValueError):
+            train_stage5(episodes=1, max_environment_steps=5)
+        with self.assertRaises(ValueError):
+            train_stage5()
+
+    def test_fixed_step_runner_saves_separate_short_runs(self):
+        import json
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tempfile
+
+        root = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as directory:
+            command = [sys.executable, str(root / "run_q_learning_experiment.py"),
+                       "--steps", "3", "--seeds", "0", "--evaluation-episodes", "1",
+                       "--output-root", directory]
+            for _ in range(2):
+                subprocess.run(command, cwd=root, check=True, capture_output=True, text=True)
+            folders = list(Path(directory).iterdir())
+            self.assertEqual(len(folders), 2)
+            for folder in folders:
+                settings = json.loads((folder / "settings.json").read_text())
+                self.assertEqual(settings["settings"]["training_step_budget"], 3)
+                self.assertEqual(settings["settings"]["epsilon_decay_steps"], 20000)
+                result = json.loads((folder / "seed_0.json").read_text())
+                self.assertEqual(result["training"]["environment_steps"], 3)
+                self.assertEqual(result["training"]["partial_episodes"], 1)
+                self.assertIsNone(result["training"]["success_rate"])
+                self.assertTrue(result["evaluation_table_unchanged"])
+                summary = json.loads((folder / "summary.json").read_text())
+                self.assertEqual(summary["status"], "complete")
+                self.assertEqual(summary["total_training_environment_steps"], 3)
+
+    def test_runner_works_without_local_pilot_script(self):
+        import json
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tempfile
+        root = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory)
+            for name in ("q_learning.py", "warehouse_env.py", "run_q_learning_experiment.py"):
+                (snapshot / name).write_bytes((root / name).read_bytes())
+            self.assertFalse((snapshot / "run_q_learning_pilot.py").exists())
+            # Supply only Git metadata; execute the real standalone runner.
+            command = [sys.executable, "-c",
+                       "from unittest.mock import patch; "
+                       "import run_q_learning_experiment as runner; "
+                       "metadata = [" + repr(subprocess.check_output(
+                           ["git", "rev-parse", "HEAD"], cwd=root, text=True)) + ", '']; "
+                       "\nwith patch.object(runner.subprocess, 'check_output', side_effect=metadata): "
+                       "runner.main()",
+                       "--steps", "3", "--seeds", "0", "--evaluation-episodes", "1"]
+            subprocess.run(command, cwd=snapshot, check=True, capture_output=True, text=True)
+            result_folder = next((snapshot / "runs").iterdir())
+            settings = json.loads((result_folder / "settings.json").read_text())
+            self.assertNotIn("run_q_learning_pilot.py", settings["source_sha256"])
+            summary = json.loads((result_folder / "summary.json").read_text())
+            self.assertEqual(summary["total_training_environment_steps"], 3)
+
+
 if __name__ == "__main__":
     unittest.main()
