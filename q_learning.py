@@ -147,17 +147,20 @@ def stage5_epsilon(step, decay_steps=20000):
 
 
 def _summarize_stage5(results):
-    successful_steps = [result["steps"] for result in results if result["delivered"]]
-    count = len(results)
+    completed = [result for result in results if not result.get("partial", False)]
+    successful_steps = [result["steps"] for result in completed if result["delivered"]]
+    count = len(completed)
     return {
         "episodes": results,
+        "completed_episodes": count,
+        "partial_episodes": len(results) - count,
         "environment_steps": sum(result["steps"] for result in results),
         "deliveries": len(successful_steps),
-        "battery_failures": sum(result["battery_depleted"] for result in results),
-        "timeouts": sum(result["truncated"] for result in results),
-        "success_rate": len(successful_steps) / count,
-        "average_reward": sum(result["reward"] for result in results) / count,
-        "average_steps": sum(result["steps"] for result in results) / count,
+        "battery_failures": sum(result["battery_depleted"] for result in completed),
+        "timeouts": sum(result["truncated"] for result in completed),
+        "success_rate": len(successful_steps) / count if count else None,
+        "average_reward": sum(result["reward"] for result in completed) / count if count else None,
+        "average_steps": sum(result["steps"] for result in completed) / count if count else None,
         "steps_per_successful_delivery": (
             sum(successful_steps) / len(successful_steps) if successful_steps else None
         ),
@@ -165,9 +168,17 @@ def _summarize_stage5(results):
     }
 
 
-def train_stage5(episodes, seed=0, alpha=0.1, gamma=0.99, epsilon_decay_steps=20000):
-    if type(episodes) is not int or episodes <= 0:
+def train_stage5(episodes=None, seed=0, alpha=0.1, gamma=0.99, epsilon_decay_steps=20000,
+                 max_environment_steps=None):
+    if episodes is None and max_environment_steps is None:
+        raise ValueError("Provide episodes or max_environment_steps.")
+    if episodes is not None and max_environment_steps is not None:
+        raise ValueError("Choose episodes or max_environment_steps, not both.")
+    if episodes is not None and (type(episodes) is not int or episodes <= 0):
         raise ValueError("Episodes must be a positive integer.")
+    if max_environment_steps is not None and (
+            type(max_environment_steps) is not int or max_environment_steps <= 0):
+        raise ValueError("max_environment_steps must be a positive integer.")
     if not 0 <= alpha <= 1 or not 0 <= gamma <= 1:
         raise ValueError("Alpha and gamma must be between 0 and 1.")
     stage5_epsilon(0, epsilon_decay_steps)
@@ -177,7 +188,8 @@ def train_stage5(episodes, seed=0, alpha=0.1, gamma=0.99, epsilon_decay_steps=20
     rng = np.random.default_rng(seed)
     results = []
     environment_steps = 0
-    for episode in range(episodes):
+    episode = 0
+    while True:
         obs, _ = env.reset(seed=seed if episode == 0 else None)
         state = get_stage5_state(obs)
         charger = tuple(int(value) for value in obs[209:211])
@@ -195,16 +207,24 @@ def train_stage5(episodes, seed=0, alpha=0.1, gamma=0.99, epsilon_decay_steps=20
             total_reward += reward
             steps += 1
             environment_steps += 1
-            if terminated or truncated:
+            budget_reached = (max_environment_steps is not None
+                              and environment_steps >= max_environment_steps)
+            if terminated or truncated or budget_reached:
                 break
         results.append({"delivered": info["delivered"], "battery_depleted": info["battery_depleted"],
                         "terminated": terminated, "truncated": truncated,
+                        "partial": not (terminated or truncated),
                         "reward": total_reward, "steps": steps, "charging_visits": charging_visits,
                         "q_table_states": len(q_table)})
+        episode += 1
+        if budget_reached or (episodes is not None and episode >= episodes):
+            break
     env.close()
     summary = _summarize_stage5(results)
     summary["q_table_states"] = len(q_table)
     summary["final_epsilon"] = stage5_epsilon(environment_steps, epsilon_decay_steps)
+    summary["requested_environment_steps"] = max_environment_steps
+    summary["stop_reason"] = "step_budget" if max_environment_steps is not None else "episode_limit"
     return q_table, summary
 
 
