@@ -1,7 +1,7 @@
 
 import unittest
 
-from reward_shaping import manhattan_distance, get_current_goal
+from reward_shaping import manhattan_distance, get_current_goal, calculate_shaping_reward
 
 
 class TestRewardShaping(unittest.TestCase):
@@ -28,6 +28,36 @@ class TestRewardShaping(unittest.TestCase):
         self.assertEqual(goal[0], 4)
         self.assertEqual(goal[1], 4)
 
+    
+    def test_moving_closer_gives_positive_shaping(self):
+        state = [0, 0, 0, 4, 4, 4, False]
+        next_state = [0, 1, 0, 4, 4, 4, False]
+
+        reward = calculate_shaping_reward(state, next_state, 0.99)
+
+        self.assertAlmostEqual(reward, 1.03)
+
+    def test_moving_farther_gives_negative_shaping(self):
+        state = [0, 0, 0, 4, 4, 4, False]
+        next_state = [0, 0, 0, 4, 4, 4, False]
+
+        # Simulate a move farther from the package.
+        next_state[0] = 1
+        next_state[1] = 0
+
+        reward = calculate_shaping_reward(state, next_state, 0.99)
+
+        self.assertAlmostEqual(reward, -0.95)
+
+    def test_terminal_state_uses_zero_potential(self):
+        state = [3, 3, 0, 4, 4, 4, True]
+        next_state = [4, 4, 0, 4, 4, 4, True]
+
+        reward = calculate_shaping_reward(
+            state, next_state, 0.99, terminated=True
+        )
+
+        self.assertAlmostEqual(reward, 2.0)
 
 if __name__ == "__main__":
     unittest.main()
