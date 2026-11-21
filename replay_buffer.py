@@ -9,7 +9,7 @@ class ReplayBuffer:
     def __init__(self, capacity):
         if not isinstance(capacity, int) or isinstance(capacity, bool) or capacity <= 0:
             raise ValueError("Capacity must be a positive integer.")
-
+        #create deque with maximum capacity to store experiences
         self.capacity = capacity
         self.buffer = deque(maxlen=capacity)
 
@@ -22,7 +22,7 @@ class ReplayBuffer:
             bool(terminated),
             bool(truncated)
         )
-
+        #append one experience to replay buffer
         self.buffer.append(experience)
 
     def sample(self, batch_size):
@@ -31,9 +31,9 @@ class ReplayBuffer:
 
         if batch_size <= 0 or batch_size > len(self.buffer):
             raise ValueError("Invalid batch size.")
-
+        # select random experience 
         batch = random.sample(list(self.buffer), batch_size)
-
+        #separate experience to different variables
         states, actions, rewards, next_states, terminated, truncated = zip(*batch)
 
         return (
