@@ -24,8 +24,10 @@ Returns in the logs and evaluation are always the environment's true reward
 """
 
 import argparse
+import copy
 import csv
 import json
+import random
 import time
 from pathlib import Path
 
@@ -37,7 +39,7 @@ from replay_buffer import ReplayBuffer
 from warehouse_env import WarehouseEnv
 from wrappers import GoalDirection, PotentialShaping, ScaleObservation
 
-CSV_FIELDS = ["episode", "stage", "env_return", "shaped_return", "steps", "delivered",
+CSV_FIELDS = ["episode", "stage", "review", "env_return", "shaped_return", "steps", "delivered",
               "battery_depleted", "truncated", "epsilon", "mean_loss", "stage_success_rate"]
 
 
@@ -89,7 +91,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
           gamma=0.99, learning_rate=5e-4, batch_size=64, buffer_size=100_000, warmup=1_000,
           target_update_every=500, epsilon_start=1.0, epsilon_end=0.05, epsilon_decay=20_000,
           stage_epsilon_start=0.3, stage_epsilon_decay=10_000, window=100, threshold=0.9,
-          min_episodes=100, max_episodes_per_stage=1500, eval_episodes=100, promotion_eval_episodes=20,
+          min_episodes=100, max_episodes_per_stage=1500, eval_episodes=100, promotion_eval_episodes=20, review_prob=0.2,
           out_dir=None, log_every=100, verbose=True):
     """Train one DQN agent and return (agent, summary).
 
@@ -99,6 +101,15 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
     On each promotion the replay buffer is kept (older-stage experiences
     help against forgetting) and epsilon jumps back to stage_epsilon_start so
     the robot explores the new walls, obstacles or battery for a while.
+
+    Against forgetting: after the first promotion, each episode has a
+    `review_prob` chance of being a review episode on a random finished stage.
+    Review episodes train the network but don't count toward promotion.
+
+    Best model: whenever the rolling success rate on the current stage reaches
+    a new high (with a full window), the network is copied. At the end, both
+    the final and the best network are evaluated, and the best one is saved
+    as model_best.pt.
     """
     if mode not in ("curriculum", "direct"):
         raise ValueError("[FAIL] mode must be 'curriculum' or 'direct'.")
@@ -112,9 +123,20 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
                                 min_episodes=min_episodes,
                                 max_episodes=max(min_episodes, max_episodes_per_stage))
 
-    env = make_env(curriculum.stage, shaping, gamma, shaping_weight, goal_direction)
-    env.reset(seed=seed)
-    env.action_space.seed(seed)
+    # One environment per stage, created the first time it's needed, so review
+    # episodes can return to an earlier stage without losing its random layouts.
+    envs = {}
+
+    def env_for(stage_number):
+        if stage_number not in envs:
+            new_env = make_env(stage_number, shaping, gamma, shaping_weight, goal_direction)
+            new_env.reset(seed=seed + 1000 * (stage_number - curriculum.stages[0]))
+            new_env.action_space.seed(seed)
+            envs[stage_number] = new_env
+        return envs[stage_number]
+
+    env = env_for(curriculum.stage)
+    review_rng = random.Random(seed)  # decides which episodes are reviews
 
     agent = DQNAgent(state_dim=env.observation_space.shape[0], n_actions=env.action_space.n,
                      learning_rate=learning_rate, gamma=gamma, target_update_every=target_update_every,
@@ -130,8 +152,15 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
         writer.writeheader()
 
     stage_step, total_steps, start = 0, 0, time.time()
+    best_rate, best_state, best_info = -1.0, None, None
     try:
         for episode in range(1, episodes + 1):
+            # Review an earlier stage now and then (curriculum only, after Stage 1).
+            finished = curriculum.stages[:curriculum.index]
+            review = mode == "curriculum" and bool(finished) and review_rng.random() < review_prob
+            episode_stage = review_rng.choice(finished) if review else curriculum.stage
+            env = env_for(episode_stage)
+
             state, info = env.reset()
             env_return, shaped_return, steps, losses, done = 0.0, 0.0, 0, [], False
             terminated = truncated = False
@@ -155,7 +184,8 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
             delivered = bool(info.get("delivered"))
             row = {
                 "episode": episode,
-                "stage": curriculum.stage,
+                "stage": episode_stage,
+                "review": int(review),
                 "env_return": round(env_return, 3),
                 "shaped_return": round(shaped_return, 3),
                 "steps": steps,
@@ -165,11 +195,21 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
                 "epsilon": round(agent.epsilon.value(stage_step), 4),
                 "mean_loss": round(float(np.mean(losses)), 5) if losses else "",
             }
-            promotion = curriculum.record(env_return, steps, delivered, episode)
+            # Review episodes train the network but don't count toward promotion.
+            promotion = None if review else curriculum.record(env_return, steps, delivered, episode)
             row["stage_success_rate"] = round(curriculum.success_rate(), 3) if not promotion else \
                 curriculum.history[-1]["success_rate"]
             if writer:
                 writer.writerow(row)
+
+            # Best model: copy the network when the current stage's rolling success
+            # reaches a new high over a full window.
+            if not review and not promotion and len(curriculum.logger.recent_episodes) >= window \
+                    and curriculum.success_rate() > best_rate:
+                best_rate = curriculum.success_rate()
+                best_state = copy.deepcopy(agent.q_network.state_dict())
+                best_info = {"stage": curriculum.stage, "episode": episode,
+                             "training_success_rate": round(best_rate, 3)}
 
             if episode % log_every == 0:
                 if csv_file:
@@ -198,8 +238,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
                 if out_dir is not None:
                     agent.save(out_dir / f"model_after_stage{done_stage['stage']}.pt")
 
-                env = make_env(curriculum.stage, shaping, gamma, shaping_weight, goal_direction)
-                env.reset(seed=seed + 1000 * curriculum.stage)
+                best_rate, best_state, best_info = -1.0, None, None  # new stage, new best
                 agent.epsilon = EpsilonSchedule(stage_epsilon_start, epsilon_end, stage_epsilon_decay)
                 stage_step = 0
     finally:
@@ -208,6 +247,16 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
 
     eval_stages = curriculum.stages if mode == "curriculum" else (stage,)
     evaluation = [evaluate(agent, s, episodes=eval_episodes, goal_direction=goal_direction) for s in eval_stages]
+
+    # Evaluate the best network too, then put the final one back.
+    if best_state is not None:
+        final_state = copy.deepcopy(agent.q_network.state_dict())
+        agent.q_network.load_state_dict(best_state)
+        best_info["evaluation"] = [evaluate(agent, s, episodes=eval_episodes, goal_direction=goal_direction)
+                                   for s in eval_stages]
+        if out_dir is not None:
+            agent.save(out_dir / "model_best.pt")
+        agent.q_network.load_state_dict(final_state)
 
     summary = {
         "mode": mode,
@@ -221,6 +270,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
         "final_training_stage": curriculum.stage,
         "stage_history": curriculum.history,
         "evaluation": evaluation,
+        "best": best_info,
         "settings": {
             "stage": stage, "shaping_weight": shaping_weight, "gamma": gamma,
             "learning_rate": learning_rate, "batch_size": batch_size, "buffer_size": buffer_size,
@@ -230,6 +280,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
             "window": window, "threshold": threshold, "min_episodes": min_episodes,
             "max_episodes_per_stage": max_episodes_per_stage,
             "promotion_eval_episodes": promotion_eval_episodes,
+            "review_prob": review_prob,
         },
     }
     if out_dir is not None:
@@ -242,6 +293,12 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
             print(f"  Stage {result['stage']}: success {result['success_rate']:.2f} | "
                   f"avg return {result['average_return']:7.2f} | avg steps {result['average_steps']:6.1f}"
                   + (f" | battery failures {result['battery_failures']}" if result["stage"] == 5 else ""))
+        if best_info is not None:
+            print(f"\nBest network (Stage {best_info['stage']}, episode {best_info['episode']}, "
+                  f"training success {best_info['training_success_rate']:.2f}):")
+            for result in best_info["evaluation"]:
+                print(f"  Stage {result['stage']}: success {result['success_rate']:.2f} | "
+                      f"avg return {result['average_return']:7.2f} | avg steps {result['average_steps']:6.1f}")
     return agent, summary
 
 
@@ -259,6 +316,8 @@ def main():
     parser.add_argument("--shaping-weight", type=float, default=1.0)
     parser.add_argument("--threshold", type=float, default=0.9)
     parser.add_argument("--max-episodes-per-stage", type=int, default=1500)
+    parser.add_argument("--review-prob", type=float, default=0.2,
+                        help="Chance that a curriculum episode reviews an earlier stage (0 turns it off).")
     parser.add_argument("--eval-episodes", type=int, default=100)
     parser.add_argument("--name", default=None, help="Folder name under runs/.")
     args = parser.parse_args()
@@ -274,7 +333,7 @@ def main():
         + [f"seed{args.seed}"])
     train(mode=args.mode, stage=args.stage, episodes=args.episodes, seed=args.seed,
           shaping=shaping, shaping_weight=args.shaping_weight, double_dqn=double_dqn, goal_direction=goal_direction, threshold=args.threshold,
-          max_episodes_per_stage=args.max_episodes_per_stage, eval_episodes=args.eval_episodes,
+          max_episodes_per_stage=args.max_episodes_per_stage, eval_episodes=args.eval_episodes, review_prob=args.review_prob,
           out_dir=Path("runs") / name)
 
 
