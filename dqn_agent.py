@@ -101,7 +101,7 @@ class DQNAgent:
     """
 
     def __init__(self, state_dim, n_actions, hidden_size=128, epsilon=None, seed=None, 
-                 learning_rate=1e-3, gamma=0.99, target_update_every=500, grad_clip_norm=10.0):
+                 learning_rate=1e-3, gamma=0.99, target_update_every=500, grad_clip_norm=10., double_dqn=True):
         """
             Args:
                 state_dim: how many numbers describe a situation (212 for the warehouse).
@@ -114,6 +114,9 @@ class DQNAgent:
                 gamma: how much future points count
                 target_update_every: learning steps between photocopies
                 grad_clip_norm: the biggest nudge allowed (rail just in case)
+                double_dqn: True = the main network picks the next move and the
+                photocopy grades it (Double DQN). False = the photocopy does
+                both (plain DQN), which tends to overestimate scores.
         """
 
         if seed is not None:
@@ -127,6 +130,7 @@ class DQNAgent:
         self.gamma = gamma
         self.target_update_every = target_update_every
         self.grad_clip_norm = grad_clip_norm
+        self.double_dqn = double_dqn
         
         self.q_network = QNetwork(state_dim, n_actions, hidden_size) # The network that scores every move.
         self.target_network = QNetwork(state_dim, n_actions, hidden_size) # the frozen photocopy
@@ -174,11 +178,15 @@ class DQNAgent:
         """
         Calculate the "better answer" for a batch of cards.
 
-        better answer = reward + gamma * (best photocopy score from the next square)
+        better answer = reward + gamma * (best photocopy score from the next move)
 
         If the job is done (terminated), there is no next square, so the better
         answer is just the reward. A timeout (truncated) is not passed in here
         on purpose: the robot could have kept going, so its future still counts.
+
+        With Double DQN, the main network chooses that next move and the
+        photocopy scores it. Splitting the jobs stops the scores from drifting
+        too high.
 
         Args:
             rewards: tensor of shape (batch_size).
@@ -188,10 +196,25 @@ class DQNAgent:
         Returns:
             A tensor of shape (batch_size) with one better answer per card.
         """
-        with torch.no_grad():  # the answer key is never nudged
-            # Best of the 4 photocopy scores, for every next square.
-            best_next = self.target_network(next_states).max(dim=1).values
-            # (1 - terminated) is 0 when the job is done, which removes the future part.
+        # with torch.no_grad():  # the answer key is never nudged
+        #     # Best of the 4 photocopy scores, for every next square.
+        #     best_next = self.target_network(next_states).max(dim=1).values
+        #     # (1 - terminated) is 0 when the job is done, which removes the future part.
+        #     return rewards + self.gamma * best_next * (1.0 - terminated)
+
+        with torch.no_grad():
+            target_scores = self.target_network(next_states)
+
+            if self.double_dqn:
+                # This is the double DQN, were the main network picks the best next move
+                best_actions = self.q_network(next_states).argmax(dim=1, keepdim=True)
+                # and the photocopy grades that chosen move. 
+                best_next = target_scores.gather(1, best_actions).squeeze(1)
+                # These are the same gather and squeeze steps that learn() already uses just applied to next states.
+            else:
+                best_next = target_scores.max(dim=1).values
+
+            # (1 - terminated) is 0 when the job is done, which removes the future part. 
             return rewards + self.gamma * best_next * (1.0 - terminated)
 
     def learn(self, batch):
