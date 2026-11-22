@@ -35,27 +35,33 @@ from curriculum import Curriculum
 from dqn_agent import DQNAgent, EpsilonSchedule
 from replay_buffer import ReplayBuffer
 from warehouse_env import WarehouseEnv
-from wrappers import PotentialShaping, ScaleObservation
+from wrappers import GoalDirection, PotentialShaping, ScaleObservation
 
 CSV_FIELDS = ["episode", "stage", "env_return", "shaped_return", "steps", "delivered",
               "battery_depleted", "truncated", "epsilon", "mean_loss", "stage_success_rate"]
 
 
-def make_env(stage, shaping=True, gamma=0.99, shaping_weight=1.0):
-    """Raw warehouse -> (optional) shaping -> scale to 0-1. Shaping must come first."""
+def make_env(stage, shaping=True, gamma=0.99, shaping_weight=1.0, goal_direction=True):
+    """Raw warehouse -> (optional) shaping -> scale to 0-1 -> (optional) goal direction.
+
+    Shaping must come before scaling (it needs raw grid coordinates).
+    Goal direction must come after scaling (so its values are between -1 and 1).
+    """
     env = WarehouseEnv(stage=stage)
     if shaping:
         env = PotentialShaping(env, gamma=gamma, weight=shaping_weight)
-    return ScaleObservation(env)
+    env = ScaleObservation(env)
+    if goal_direction:
+        env = GoalDirection(env)
+    return env
 
-
-def evaluate(agent, stage, episodes=100, seed=10_000):
+def evaluate(agent, stage, episodes=100, seed=10_000, goal_direction=True):
     """Greedy (no exploring) test on one stage, without shaping.
 
     Uses its own seeds (10,000 and up by default), so Stage 3-5 layouts differ
     from the ones seen during training.
     """
-    env = make_env(stage, shaping=False)
+    env = make_env(stage, shaping=False, goal_direction=goal_direction)
     returns, lengths, delivery_lengths, battery_fail = [], [], [], 0
     for i in range(episodes):
         state, _ = env.reset(seed=seed + i)
@@ -79,7 +85,7 @@ def evaluate(agent, stage, episodes=100, seed=10_000):
     }
 
 
-def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shaping_weight=1.0, double_dqn=True,
+def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shaping_weight=1.0, double_dqn=True, goal_direction=True,
           gamma=0.99, learning_rate=5e-4, batch_size=64, buffer_size=100_000, warmup=1_000,
           target_update_every=500, epsilon_start=1.0, epsilon_end=0.05, epsilon_decay=20_000,
           stage_epsilon_start=0.3, stage_epsilon_decay=10_000, window=100, threshold=0.9,
@@ -106,7 +112,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
                                 min_episodes=min_episodes,
                                 max_episodes=max(min_episodes, max_episodes_per_stage))
 
-    env = make_env(curriculum.stage, shaping, gamma, shaping_weight)
+    env = make_env(curriculum.stage, shaping, gamma, shaping_weight, goal_direction)
     env.reset(seed=seed)
     env.action_space.seed(seed)
 
@@ -183,7 +189,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
                 # curriculum.index already points at the NEW stage, so [:index] = finished stages.
                 finished = curriculum.stages[:curriculum.index]
                 done_stage["evaluation"] = [
-                    evaluate(agent, s, episodes=promotion_eval_episodes) for s in finished]
+                    evaluate(agent, s, episodes=promotion_eval_episodes, goal_direction=goal_direction) for s in finished]
                 if verbose:
                     scores = ", ".join(f"Stage {r['stage']} {r['success_rate']:.2f}"
                                        for r in done_stage["evaluation"])
@@ -192,7 +198,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
                 if out_dir is not None:
                     agent.save(out_dir / f"model_after_stage{done_stage['stage']}.pt")
 
-                env = make_env(curriculum.stage, shaping, gamma, shaping_weight)
+                env = make_env(curriculum.stage, shaping, gamma, shaping_weight, goal_direction)
                 env.reset(seed=seed + 1000 * curriculum.stage)
                 agent.epsilon = EpsilonSchedule(stage_epsilon_start, epsilon_end, stage_epsilon_decay)
                 stage_step = 0
@@ -201,13 +207,14 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
             csv_file.close()
 
     eval_stages = curriculum.stages if mode == "curriculum" else (stage,)
-    evaluation = [evaluate(agent, s, episodes=eval_episodes) for s in eval_stages]
+    evaluation = [evaluate(agent, s, episodes=eval_episodes, goal_direction=goal_direction) for s in eval_stages]
 
     summary = {
         "mode": mode,
         "seed": seed,
         "shaping": shaping,
         "double_dqn": double_dqn,
+        "goal_direction": goal_direction,
         "episodes": episodes,
         "total_steps": total_steps,
         "train_seconds": round(time.time() - start, 1),
@@ -246,6 +253,8 @@ def main():
     parser.add_argument("--episodes", type=int, default=4000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-shaping", action="store_true")
+    parser.add_argument("--no-goal-direction", action="store_true",
+                        help="Leave out the 4 goal/charger direction inputs.")
     parser.add_argument("--no-double-dqn", action="store_true", help="Use plain DQN targets instead of Double DQN")
     parser.add_argument("--shaping-weight", type=float, default=1.0)
     parser.add_argument("--threshold", type=float, default=0.9)
@@ -256,13 +265,15 @@ def main():
 
     shaping = not args.no_shaping
     double_dqn = not args.no_double_dqn
+    goal_direction = not args.no_goal_direction
     name = args.name or "_".join([
         args.mode if args.mode == "curriculum" else f"direct{args.stage}",
         "shaped" if shaping else "plain"]
         + ([] if double_dqn else ["nodouble"])
+        + ([] if goal_direction else ["nogoal"])
         + [f"seed{args.seed}"])
     train(mode=args.mode, stage=args.stage, episodes=args.episodes, seed=args.seed,
-          shaping=shaping, shaping_weight=args.shaping_weight, double_dqn=double_dqn, threshold=args.threshold,
+          shaping=shaping, shaping_weight=args.shaping_weight, double_dqn=double_dqn, goal_direction=goal_direction, threshold=args.threshold,
           max_episodes_per_stage=args.max_episodes_per_stage, eval_episodes=args.eval_episodes,
           out_dir=Path("runs") / name)
 

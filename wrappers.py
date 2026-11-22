@@ -63,3 +63,38 @@ class PotentialShaping(gym.Wrapper):
         self._last_obs = obs
         info = dict(info, env_reward=float(reward), shaping_bonus=float(bonus))
         return obs, float(reward + self.weight * bonus), terminated, truncated, info
+
+class GoalDirection(gym.ObservationWrapper):
+    """Adds 4 'compass' values to the end of the observation.
+
+        [goal row - my row, goal col - my col, charger row - my row, charger col - my col]
+
+    The goal is the package before pickup and the delivery spot after.
+    The charger values are 0 when the stage has no charger.
+
+    We want to wrap it OUTSIDE ScaleObservation, so the coordinates are already divided by 9
+    and every difference is between -1 and 1:
+        GoalDirection(ScaleObservation(WarehouseEnv(stage=3)))
+    """
+
+    def __init__(self, env):
+        super().__init__(env)
+        old = env.observation_space
+        # The 4 new values range from -1 (goal far up/left) to 1 (far down/right).
+        low = np.concatenate([old.low, -np.ones(4, dtype=np.float32)]).astype(np.float32)
+        high = np.concatenate([old.high, np.ones(4, dtype=np.float32)]).astype(np.float32)
+        self.observation_space = spaces.Box(low=low, high=high, dtype=np.float32)
+
+    def observation(self, observation):
+        me = observation[0:2]
+        # Carrying (index 6) decides the goal: delivery spot if carrying, else package.
+        goal = observation[4:6] if observation[6] > 0.5 else observation[2:4]
+        # Index 211 says whether this stage has a charger.
+        charger_on = observation[211] > 0.5
+        to_charger = observation[209:211] - me if charger_on else np.zeros(2, dtype=np.float32)
+        extra = np.concatenate([goal - me, to_charger]).astype(np.float32)
+        return np.concatenate([observation, extra]).astype(np.float32)
+    
+        # The wrapper order is the opposite of shaping's. Shaping goes inside scaling, 
+        # because it needs real grid distances. Goal direction goes outside, because after scaling,
+        # the differences are already between −1 and 1, which is a good input range for the network.
