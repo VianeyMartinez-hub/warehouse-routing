@@ -83,7 +83,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
           gamma=0.99, learning_rate=5e-4, batch_size=64, buffer_size=100_000, warmup=1_000,
           target_update_every=500, epsilon_start=1.0, epsilon_end=0.05, epsilon_decay=20_000,
           stage_epsilon_start=0.3, stage_epsilon_decay=10_000, window=100, threshold=0.9,
-          min_episodes=100, max_episodes_per_stage=1500, eval_episodes=100,
+          min_episodes=100, max_episodes_per_stage=1500, eval_episodes=100, promotion_eval_episodes=20,
           out_dir=None, log_every=100, verbose=True):
     """Train one DQN agent and return (agent, summary).
 
@@ -179,6 +179,19 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
                     print(f"  -> Stage {done_stage['stage']} {done_stage['reason']} after "
                           f"{done_stage['episodes']} episodes (success {done_stage['success_rate']:.2f}); "
                           f"moving to Stage {curriculum.stage}")
+                # Greedy test on every stage finished so far, to catch forgetting early.
+                # curriculum.index already points at the NEW stage, so [:index] = finished stages.
+                finished = curriculum.stages[:curriculum.index]
+                done_stage["evaluation"] = [
+                    evaluate(agent, s, episodes=promotion_eval_episodes) for s in finished]
+                if verbose:
+                    scores = ", ".join(f"Stage {r['stage']} {r['success_rate']:.2f}"
+                                       for r in done_stage["evaluation"])
+                    print(f"     greedy check: {scores}")
+                # Keep a copy of the network as it was when it passed this stage.
+                if out_dir is not None:
+                    agent.save(out_dir / f"model_after_stage{done_stage['stage']}.pt")
+
                 env = make_env(curriculum.stage, shaping, gamma, shaping_weight)
                 env.reset(seed=seed + 1000 * curriculum.stage)
                 agent.epsilon = EpsilonSchedule(stage_epsilon_start, epsilon_end, stage_epsilon_decay)
@@ -209,6 +222,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
             "stage_epsilon": [stage_epsilon_start, epsilon_end, stage_epsilon_decay],
             "window": window, "threshold": threshold, "min_episodes": min_episodes,
             "max_episodes_per_stage": max_episodes_per_stage,
+            "promotion_eval_episodes": promotion_eval_episodes,
         },
     }
     if out_dir is not None:

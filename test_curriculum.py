@@ -116,13 +116,20 @@ class TestTrainLoop(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             _, summary = train(mode="curriculum", episodes=6, seed=0, warmup=64, window=2,
                                min_episodes=2, max_episodes_per_stage=2, eval_episodes=1,
-                               out_dir=folder, verbose=False)
+                               promotion_eval_episodes=1, out_dir=folder, verbose=False)
             for name in ("metrics.csv", "summary.json", "model.pt"):
                 self.assertTrue(os.path.exists(os.path.join(folder, name)))
             # Six episodes with a 2-episode budget per stage reaches Stage 4.
             self.assertEqual(summary["final_training_stage"], 4)
             self.assertEqual([h["stage"] for h in summary["stage_history"]], [1, 2, 3])
             self.assertEqual(len(summary["evaluation"]), 5)
+            # Fix 1: a checkpoint and a greedy check at each promotion.
+            for stage in (1, 2, 3):
+                self.assertTrue(os.path.exists(os.path.join(folder, f"model_after_stage{stage}.pt")))
+            # After Stage N, every finished stage 1..N is tested.
+            for record in summary["stage_history"]:
+                tested = [result["stage"] for result in record["evaluation"]]
+                self.assertEqual(tested, list(range(1, record["stage"] + 1)))
 
     def test_direct_mode_stays_on_stage(self):
         from train import train
