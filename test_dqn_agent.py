@@ -22,6 +22,17 @@ from wrappers import ScaleObservation
 STATE_DIM = 212
 N_ACTIONS = 4
 
+class FixedScores(torch.nn.Module):
+    """A fake network that always returns the same 4 scores, whatever the input.
+    Lets us set exact Q-values to test which move gets picked and graded."""
+
+    def __init__(self, scores):
+        super().__init__()
+        self.scores = torch.tensor([scores], dtype=torch.float32)
+
+    def forward(self, states):
+        # One copy of the scores per situation in the batch.
+        return self.scores.repeat(states.shape[0], 1)
 
 def make_batch(batch_size=8, terminated=0.0, truncated=False, seed=0):
     rng = np.random.default_rng(seed)
@@ -146,6 +157,48 @@ class TestLearningTargets(unittest.TestCase):
         agent.compute_targets = spy
         agent.learn(make_batch(batch_size=4, terminated=False, truncated=True))
         self.assertTrue(torch.all(captured["terminated"] == 0))
+
+class TestDoubleDQN(unittest.TestCase):
+    """Example table:
+                     Up  Down  Left  Right
+        Main net      5    9     3     4    -> picks Down
+        Photocopy     6    7     2    10    -> Down is worth 7, its own max is 10
+    """
+
+    def make_agent(self, double_dqn):
+        agent = DQNAgent(STATE_DIM, N_ACTIONS, gamma=0.9, seed=0, double_dqn=double_dqn)
+        agent.q_network = FixedScores([5, 9, 3, 4])
+        agent.target_network = FixedScores([6, 7, 2, 10])
+        return agent
+
+    def targets(self, agent, terminated=0.0):
+        rewards = torch.tensor([0.0])
+        next_states = torch.zeros(1, STATE_DIM)
+        return agent.compute_targets(rewards, next_states, torch.tensor([terminated]))
+
+    def test_double_dqn_is_default(self):
+        self.assertTrue(DQNAgent(STATE_DIM, N_ACTIONS, seed=0).double_dqn)
+
+    def test_double_dqn_main_net_picks_photocopy_grades(self):
+        # Main net picks Down; photocopy grades Down as 7.
+        target = self.targets(self.make_agent(double_dqn=True))
+        self.assertAlmostEqual(target.item(), 0.9 * 7, places=5)
+
+    def test_plain_dqn_uses_photocopy_max(self):
+        # Photocopy picks AND grades: its own max is 10 (Right).
+        target = self.targets(self.make_agent(double_dqn=False))
+        self.assertAlmostEqual(target.item(), 0.9 * 10, places=5)
+
+    def test_double_dqn_target_is_never_higher(self):
+        # Grading the main net's pick can never beat the photocopy's own max.
+        double = self.targets(self.make_agent(double_dqn=True)).item()
+        plain = self.targets(self.make_agent(double_dqn=False)).item()
+        self.assertLessEqual(double, plain)
+
+    def test_terminated_ignores_future_in_both_modes(self):
+        for double_dqn in (True, False):
+            target = self.targets(self.make_agent(double_dqn), terminated=1.0)
+            self.assertAlmostEqual(target.item(), 0.0)
 
 
 class TestLearning(unittest.TestCase):
