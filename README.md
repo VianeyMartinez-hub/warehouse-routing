@@ -147,7 +147,11 @@ Both stage results are from one training seed, not a multi-seed comparison. To r
 
 ## DQN agent (Phase 1)
 
-`dqn_agent.py` contains the Q-network, epsilon-greedy action selection, and a target network. The network maps the 212-value observation to one Q-value per action (128 → 128 hidden units). Epsilon decays linearly, for example from 1.0 to 0.05. The target network is a frozen copy of the Q-network that computes learning targets and is synced every `target_update_every` learning steps. Training uses Huber loss with gradient clipping.
+`dqn_agent.py` contains the Q-network, epsilon-greedy action selection, and a target network. The network maps the 212-value observation to one Q-value per action (128 → 128 hidden units). Epsilon decays linearly, for example from 1.0 to 0.05. The target network is a frozen copy of the Q-network that computes learning targets and is synced every `target_update_every` learning steps.
+
+By default the agent uses Double DQN targets: the Q-network chooses the best next action and the target network scores it. Using one network for both tends to overestimate Q-values, because it favors actions whose scores happen to be too high. Pass `double_dqn=False` to `DQNAgent` for plain DQN targets, where the target network both chooses and scores the next action.
+
+Training uses Huber loss with gradient clipping.
 
 `agent.learn(batch)` takes the six arrays returned by `ReplayBuffer.sample()`. Only `terminated` removes the future-value term from the target; `truncated` transitions are still bootstrapped, because a timeout does not mean the next state has no future.
 
@@ -203,13 +207,16 @@ python train.py --mode curriculum                 # Stages 1 -> 5
 python train.py --mode direct --stage 5           # baseline: straight to Stage 5
 python train.py --mode curriculum --no-shaping    # curriculum without shaping
 python train.py --mode curriculum --seed 1        # another seed
+python train.py --mode curriculum --no-double-dqn # plain DQN instead of Double DQN
 ```
 
 Each run writes to `runs/<name>/`, for example `runs/curriculum_shaped_seed0/`:
 
 - `metrics.csv`: one row per training episode with stage, unshaped and shaped return, steps, delivery, battery failure, timeout, epsilon, mean loss, and rolling stage success rate.
-- `summary.json`: settings, stage history, and final greedy evaluation.
+- `summary.json`: settings (including whether shaping and Double DQN were on), stage history, and final greedy evaluation.
 - `model.pt`: trained Q-network weights.
+
+Run names add `_nodouble` when Double DQN is off, for example `runs/curriculum_shaped_nodouble_seed0/`, so plain DQN runs never overwrite Double DQN runs.
 
 The final evaluation is greedy (epsilon 0) and unshaped, and uses 100 episodes per stage on seeds 10,000-10,099. Those seeds are separate from training, so Stage 3-5 layouts are new to the agent. Curriculum runs are evaluated on all five stages, and direct runs only on their own stage.
 
