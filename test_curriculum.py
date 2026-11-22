@@ -1,0 +1,142 @@
+import os
+import tempfile
+import unittest
+
+import numpy as np
+
+from curriculum import Curriculum
+from warehouse_env import WarehouseEnv
+from wrappers import PotentialShaping, ScaleObservation
+
+
+class TestCurriculum(unittest.TestCase):
+
+    def test_starts_on_first_stage(self):
+        curriculum = Curriculum()
+        self.assertEqual(curriculum.stage, 1)
+        self.assertFalse(curriculum.is_final_stage)
+
+    def test_promotes_after_mastery(self):
+        curriculum = Curriculum(window=10, threshold=0.9, min_episodes=10, max_episodes=50)
+        reasons = [curriculum.record(10, 8, True, episode) for episode in range(1, 11)]
+        self.assertEqual(reasons[:9], [None] * 9)
+        self.assertEqual(reasons[9], "mastered")
+        self.assertEqual(curriculum.stage, 2)
+        self.assertEqual(curriculum.history[0]["stage"], 1)
+        self.assertEqual(curriculum.history[0]["episodes"], 10)
+
+    def test_new_stage_starts_with_empty_window(self):
+        curriculum = Curriculum(window=10, threshold=0.9, min_episodes=10, max_episodes=50)
+        for episode in range(1, 11):
+            curriculum.record(10, 8, True, episode)
+        self.assertEqual(curriculum.success_rate(), 0.0)
+        self.assertEqual(curriculum.episodes_on_stage, 0)
+
+    def test_does_not_promote_below_threshold(self):
+        curriculum = Curriculum(window=10, threshold=0.9, min_episodes=10, max_episodes=50)
+        for episode in range(1, 21):
+            self.assertIsNone(curriculum.record(-200, 200, episode % 2 == 0, episode))
+        self.assertEqual(curriculum.stage, 1)
+
+    def test_promotes_on_budget(self):
+        curriculum = Curriculum(window=10, threshold=0.9, min_episodes=10, max_episodes=15)
+        reasons = [curriculum.record(-200, 200, False, episode) for episode in range(1, 16)]
+        self.assertEqual(reasons[-1], "budget")
+        self.assertEqual(curriculum.stage, 2)
+
+    def test_final_stage_never_promotes(self):
+        curriculum = Curriculum(stages=(5,), window=10, min_episodes=10, max_episodes=10)
+        for episode in range(1, 31):
+            self.assertIsNone(curriculum.record(10, 8, True, episode))
+        self.assertEqual(curriculum.stage, 5)
+        self.assertEqual(curriculum.history, [])
+
+    def test_invalid_settings(self):
+        with self.assertRaises(ValueError):
+            Curriculum(stages=())
+        with self.assertRaises(ValueError):
+            Curriculum(window=100, min_episodes=50)
+        with self.assertRaises(ValueError):
+            Curriculum(min_episodes=200, max_episodes=100)
+        with self.assertRaises(ValueError):
+            Curriculum(threshold=1.5)
+
+
+class TestPotentialShaping(unittest.TestCase):
+
+    def test_moving_closer_earns_bonus(self):
+        env = PotentialShaping(WarehouseEnv(stage=1), gamma=0.99)
+        env.reset(seed=0)
+        _, reward, _, _, info = env.step(3)  # right: (0,0) -> (0,1), package at (0,4)
+        self.assertEqual(info["env_reward"], -1.0)
+        self.assertAlmostEqual(info["shaping_bonus"], 0.99 * -3 - (-4))
+        self.assertAlmostEqual(reward, -1.0 + info["shaping_bonus"])
+
+    def test_moving_away_is_penalized(self):
+        env = PotentialShaping(WarehouseEnv(stage=1), gamma=0.99)
+        env.reset(seed=0)
+        env.step(3)
+        _, _, _, _, info = env.step(2)  # back left, away from the package
+        self.assertLess(info["shaping_bonus"], 0)
+
+    def test_weight_zero_keeps_env_reward(self):
+        env = PotentialShaping(WarehouseEnv(stage=2), weight=0.0)
+        env.reset(seed=0)
+        for action in (3, 1, 2, 0):
+            _, reward, _, _, info = env.step(action)
+            self.assertEqual(reward, info["env_reward"])
+
+    def test_delivery_terminal_has_zero_next_potential(self):
+        env = PotentialShaping(WarehouseEnv(stage=1), gamma=0.99)
+        env.reset(seed=0)
+        for action in (3, 3, 3, 3, 1, 1, 1):
+            env.step(action)
+        _, reward, terminated, _, info = env.step(1)  # deliver at (4,4)
+        self.assertTrue(terminated)
+        self.assertEqual(info["env_reward"], 20.0)
+        # Was 1 step from delivery: bonus = 0.99 * 0 - (-1) = +1.
+        self.assertAlmostEqual(info["shaping_bonus"], 1.0)
+
+    def test_shaping_uses_raw_coordinates_inside_scaling(self):
+        env = ScaleObservation(PotentialShaping(WarehouseEnv(stage=1), gamma=0.99))
+        obs, _ = env.reset(seed=0)
+        self.assertLessEqual(obs.max(), 1.0)
+        _, _, _, _, info = env.step(3)
+        self.assertAlmostEqual(info["shaping_bonus"], 0.99 * -3 - (-4))
+
+    def test_negative_weight_rejected(self):
+        with self.assertRaises(ValueError):
+            PotentialShaping(WarehouseEnv(stage=1), weight=-1)
+
+
+class TestTrainLoop(unittest.TestCase):
+
+    def test_short_curriculum_run_writes_outputs(self):
+        from train import train
+        with tempfile.TemporaryDirectory() as folder:
+            _, summary = train(mode="curriculum", episodes=6, seed=0, warmup=64, window=2,
+                               min_episodes=2, max_episodes_per_stage=2, eval_episodes=1,
+                               out_dir=folder, verbose=False)
+            for name in ("metrics.csv", "summary.json", "model.pt"):
+                self.assertTrue(os.path.exists(os.path.join(folder, name)))
+            # Six episodes with a 2-episode budget per stage reaches Stage 4.
+            self.assertEqual(summary["final_training_stage"], 4)
+            self.assertEqual([h["stage"] for h in summary["stage_history"]], [1, 2, 3])
+            self.assertEqual(len(summary["evaluation"]), 5)
+
+    def test_direct_mode_stays_on_stage(self):
+        from train import train
+        _, summary = train(mode="direct", stage=3, episodes=3, seed=0, warmup=64, window=2,
+                           min_episodes=2, max_episodes_per_stage=2, eval_episodes=1, verbose=False)
+        self.assertEqual(summary["final_training_stage"], 3)
+        self.assertEqual(summary["stage_history"], [])
+        self.assertEqual([e["stage"] for e in summary["evaluation"]], [3])
+
+    def test_invalid_mode(self):
+        from train import train
+        with self.assertRaises(ValueError):
+            train(mode="random", verbose=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

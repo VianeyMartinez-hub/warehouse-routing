@@ -179,6 +179,42 @@ python sanity_check.py stage1     # greedy policy should reach +13 in 8 steps
 python sanity_check.py cartpole   # greedy policy should average at least 100 (random is ~22)
 ```
 
+## Curriculum training (Phase 2)
+
+`train.py` is the full training loop. It connects the environment, DQN agent, replay buffer, reward shaping, and metrics logger, and adds the curriculum (Required Technique 1).
+
+The curriculum starts on Stage 1 and moves up one stage at a time. After at least 100 episodes on a stage, the agent moves up when it delivered in at least 90% of the last 100 episodes. If a stage reaches 1,500 episodes without that, the agent moves up anyway, and the stage history records `"budget"` instead of `"mastered"`. Stage 5 is the last stage and never promotes.
+
+On each promotion, one network and one replay buffer carry over, since all stages share the 212-value observation and four actions. Older-stage experiences stay in the buffer to reduce forgetting. Epsilon restarts at 0.3 and decays to 0.05 over 10,000 steps so the agent explores the new stage's features.
+
+Reward shaping uses `PotentialShaping` from `wrappers.py`, which wraps Aadvika's `calculate_shaping_reward`. The wrapper order matters: shaping needs raw grid coordinates, so it goes inside `ScaleObservation`:
+
+```python
+from train import make_env
+env = make_env(stage=3, shaping=True)  # ScaleObservation(PotentialShaping(WarehouseEnv(stage=3)))
+```
+
+The wrapper stores the unshaped reward in `info["env_reward"]` and the bonus in `info["shaping_bonus"]`. Logged returns and evaluations always use the unshaped reward, so shaped and unshaped runs compare fairly.
+
+Run it from the project folder:
+
+```bash
+python train.py --mode curriculum                 # Stages 1 -> 5
+python train.py --mode direct --stage 5           # baseline: straight to Stage 5
+python train.py --mode curriculum --no-shaping    # curriculum without shaping
+python train.py --mode curriculum --seed 1        # another seed
+```
+
+Each run writes to `runs/<name>/`, for example `runs/curriculum_shaped_seed0/`:
+
+- `metrics.csv`: one row per training episode with stage, unshaped and shaped return, steps, delivery, battery failure, timeout, epsilon, mean loss, and rolling stage success rate.
+- `summary.json`: settings, stage history, and final greedy evaluation.
+- `model.pt`: trained Q-network weights.
+
+The final evaluation is greedy (epsilon 0) and unshaped, and uses 100 episodes per stage on seeds 10,000-10,099. Those seeds are separate from training, so Stage 3-5 layouts are new to the agent. Curriculum runs are evaluated on all five stages, and direct runs only on their own stage.
+
+`test_curriculum.py` covers promotion rules, the shaping wrapper, and short training runs.
+
 ## Files
 
 - `warehouse_env.py`: Stages 1-5, including static walls, randomized goals, moving obstacles, battery constraints, and automatic charging.
@@ -191,6 +227,11 @@ python sanity_check.py cartpole   # greedy policy should average at least 100 (r
 - `wrappers.py`: `ScaleObservation`, which scales observations to the range 0 to 1.
 - `test_dqn_agent.py`: Tests for the DQN agent and observation scaling.
 - `sanity_check.py`: Short training runs on Stage 1 and CartPole.
+- `reward_shaping.py`: Potential-based reward shaping using Manhattan distance to the current goal.
+- `metrics_logger.py`: Rolling success rate, steps per delivery, and convergence checks.
+- `curriculum.py`: Stage order and promotion rules for curriculum training.
+- `train.py`: Full DQN training loop with curriculum and direct modes, logging, and greedy evaluation.
+- `test_reward_shaping.py`, `test_metrics_logger.py`, `test_curriculum.py`: Tests for the modules above.
 - `requirements.txt`: NumPy, Gymnasium, and PyTorch versions.
 
 Virtual environments, Python caches, saved models (`*.pt`), and training output (`runs/`) are excluded from Git.
