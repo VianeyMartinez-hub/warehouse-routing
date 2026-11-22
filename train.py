@@ -1,7 +1,7 @@
 """
-Phase 2: the full DQN training loop.
+This is the DQN training loop.
 
-Connects the pieces built in Phase 1:
+Connects the following pieces:
     warehouse_env.py   the warehouse (Stages 1-5)
     dqn_agent.py       Q-network, epsilon-greedy, target network
     replay_buffer.py   experience replay
@@ -79,7 +79,7 @@ def evaluate(agent, stage, episodes=100, seed=10_000):
     }
 
 
-def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shaping_weight=1.0,
+def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shaping_weight=1.0, double_dqn=True,
           gamma=0.99, learning_rate=5e-4, batch_size=64, buffer_size=100_000, warmup=1_000,
           target_update_every=500, epsilon_start=1.0, epsilon_end=0.05, epsilon_decay=20_000,
           stage_epsilon_start=0.3, stage_epsilon_decay=10_000, window=100, threshold=0.9,
@@ -112,7 +112,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
 
     agent = DQNAgent(state_dim=env.observation_space.shape[0], n_actions=env.action_space.n,
                      learning_rate=learning_rate, gamma=gamma, target_update_every=target_update_every,
-                     epsilon=EpsilonSchedule(epsilon_start, epsilon_end, epsilon_decay), seed=seed)
+                     epsilon=EpsilonSchedule(epsilon_start, epsilon_end, epsilon_decay), seed=seed, double_dqn=double_dqn)
     buffer = ReplayBuffer(buffer_size)
 
     writer, csv_file = None, None
@@ -194,6 +194,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
         "mode": mode,
         "seed": seed,
         "shaping": shaping,
+        "double_dqn": double_dqn,
         "episodes": episodes,
         "total_steps": total_steps,
         "train_seconds": round(time.time() - start, 1),
@@ -231,6 +232,7 @@ def main():
     parser.add_argument("--episodes", type=int, default=4000)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-shaping", action="store_true")
+    parser.add_argument("--no-double-dqn", action="store_true", help="Use plain DQN targets instead of Double DQN")
     parser.add_argument("--shaping-weight", type=float, default=1.0)
     parser.add_argument("--threshold", type=float, default=0.9)
     parser.add_argument("--max-episodes-per-stage", type=int, default=1500)
@@ -239,11 +241,14 @@ def main():
     args = parser.parse_args()
 
     shaping = not args.no_shaping
+    double_dqn = not args.no_double_dqn
     name = args.name or "_".join([
         args.mode if args.mode == "curriculum" else f"direct{args.stage}",
-        "shaped" if shaping else "plain", f"seed{args.seed}"])
+        "shaped" if shaping else "plain"]
+        + ([] if double_dqn else ["nodouble"])
+        + [f"seed{args.seed}"])
     train(mode=args.mode, stage=args.stage, episodes=args.episodes, seed=args.seed,
-          shaping=shaping, shaping_weight=args.shaping_weight, threshold=args.threshold,
+          shaping=shaping, shaping_weight=args.shaping_weight, double_dqn=double_dqn, threshold=args.threshold,
           max_episodes_per_stage=args.max_episodes_per_stage, eval_episodes=args.eval_episodes,
           out_dir=Path("runs") / name)
 
