@@ -830,18 +830,25 @@ class TestWarehouseEnv(unittest.TestCase):
     def test_stage5_depletion_and_reset(self):
         env = WarehouseEnv(stage=5)
         initial, _ = env.reset(seed=0)
+        total_reward = 0
         for step in range(1, 26):
             before = [item.copy() for item in env.moving_obstacles]
             obs, reward, terminated, truncated, info = env.step(0)
-            self.assertEqual(reward, -2)
+            self.assertEqual(reward, -202 if step == 25 else -2)
+            total_reward += reward
             self.assertEqual(obs[207], 100 - 4 * step)
             self.assertEqual(terminated, step == 25)
             self.assertFalse(truncated)
             self.assertEqual(info, {"delivered": False, "battery_depleted": step == 25})
         self.assertEqual(env.moving_obstacles, before)
         self.assertEqual(env.step_count, 25)
-        with self.assertRaisesRegex(RuntimeError, "reset"):
-            env.step(3)
+        self.assertEqual(total_reward, -250)
+        for action in range(4):
+            with self.assertRaisesRegex(RuntimeError, "reset"):
+                env.step(action)
+        self.assertEqual(env.battery, 0)
+        self.assertEqual(env.step_count, 25)
+        self.assertEqual(env.moving_obstacles, before)
         obs, info = env.reset(seed=0)
         np.testing.assert_array_equal(obs, initial)
         self.assertEqual(env.step_count, 0)
@@ -856,11 +863,23 @@ class TestWarehouseEnv(unittest.TestCase):
         before = [item.copy() for item in env.moving_obstacles]
         _, reward, terminated, truncated, info = env.step(3)
         self.assertEqual(env.forklift_position, (0, 1))
-        self.assertEqual(reward, -1)
+        self.assertEqual(reward, -201)
         self.assertTrue(terminated)
         self.assertFalse(truncated)
         self.assertEqual(info, {"delivered": False, "battery_depleted": True})
         self.assertEqual(env.moving_obstacles, before)
+
+    def test_stage5_timeout_without_depletion_penalty(self):
+        env = WarehouseEnv(stage=5)
+        env.reset(seed=0)
+        env.battery = 8
+        env.step_count = 199
+        _, reward, terminated, truncated, info = env.step(3)
+        self.assertEqual(reward, -1)
+        self.assertEqual(env.battery, 4)
+        self.assertFalse(terminated)
+        self.assertTrue(truncated)
+        self.assertEqual(info, {"delivered": False, "battery_depleted": False})
 
     def test_stage5_timeout_with_charging(self):
         env = WarehouseEnv(stage=5)
