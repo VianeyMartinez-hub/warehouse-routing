@@ -28,6 +28,27 @@ def table_fingerprint(table):
     return len(table), digest.hexdigest()
 
 
+def load_q_table(path):
+    records = json.loads(path.read_text())
+    table = {}
+    for record in records:
+        state = record["state"]
+        key = tuple(state[:8]) + (tuple(tuple(item) for item in state[8]),)
+        table[key] = np.array(record["q_values"], dtype=np.float64)
+    return table
+
+
+def save_q_table(path, table):
+    # Keep insertion order so the reloaded table has the same fingerprint.
+    save_json(path, [{"state": state, "q_values": values.tolist()}
+                     for state, values in table.items()])
+    restored = load_q_table(path)
+    if (list(restored) != list(table)
+            or any(not np.array_equal(values, restored[state]) for state, values in table.items())
+            or table_fingerprint(restored) != table_fingerprint(table)):
+        raise RuntimeError("Saved Q-table did not reload with the same states and values.")
+
+
 def main():
     root = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description="Run fixed-step Stage 5 Q-learning experiments.")
@@ -60,7 +81,15 @@ def main():
         "epsilon_decay_steps": args.epsilon_decay_steps, "max_episode_steps": 200,
         "evaluation_seeds": evaluation_seeds, "evaluation_epsilon": 0,
         "evaluation_tie_breaking_seed": args.evaluation_tie_seed,
-        "rewards": {"movement": -1, "blocked": -2, "delivery": 20},
+        "rewards": {"movement": -1, "blocked": -2, "delivery": 20,
+                    "battery_failure_additional_penalty": -200},
+        "environment": {"grid_size": 10, "forklift_start": [0, 0],
+                        "walls": [[2, 3], [2, 4], [2, 5]],
+                        "randomized_package_and_delivery": True,
+                        "moving_obstacles": True, "battery_capacity": 100,
+                        "battery_cost_per_action": 4, "charging_station": [4, 4],
+                        "automatic_pickup_delivery_and_charging": True,
+                        "delivery_and_charging_before_depletion": True},
     }
     source_files = ("warehouse_env.py", "q_learning.py", "run_q_learning_experiment.py")
     save_json(output / "settings.json", {
@@ -89,8 +118,12 @@ def main():
             if training["environment_steps"] != args.steps:
                 raise RuntimeError("Training did not use the exact requested step budget.")
             path = output / f"seed_{seed}.json"
+            table_path = output / f"seed_{seed}_q_table.json"
+            save_q_table(table_path, table)
             result = {"training_seed": seed, "status": "trained", "training": training,
-                      "training_seconds": training_seconds}
+                      "training_seconds": training_seconds,
+                      "q_table_file": table_path.name, "q_table_reload_verified": True,
+                      "q_table_sha256": table_fingerprint(table)[1]}
             save_json(path, result)
             before = table_fingerprint(table)
             start = perf_counter()
