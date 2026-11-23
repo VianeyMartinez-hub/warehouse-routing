@@ -333,7 +333,7 @@ class TestSparseQLearning(unittest.TestCase):
                     action, expected_reward = 3, 20
                 else:
                     self.env.battery = 4
-                    action, expected_reward = 0, -2
+                    action, expected_reward = 0, -202
                 state = get_stage5_state(self.env._get_obs())
                 obs, reward, terminated, truncated, info = self.env.step(action)
                 next_state = get_stage5_state(obs)
@@ -455,7 +455,7 @@ class TestStage5Loops(unittest.TestCase):
                 self.assertEqual(summary["timeouts"], 1)
                 self.assertEqual(summary["environment_steps"], 28)
                 self.assertAlmostEqual(summary["success_rate"], 1 / 3)
-                self.assertEqual(summary["average_reward"], -11)
+                self.assertAlmostEqual(summary["average_reward"], -233 / 3)
                 self.assertAlmostEqual(summary["average_steps"], 28 / 3)
                 self.assertEqual(summary["steps_per_successful_delivery"], 2)
 
@@ -564,7 +564,7 @@ class TestStage5StepBudget(unittest.TestCase):
                     self.assertIsNone(summary["average_steps"])
                 else:
                     self.assertEqual(summary["average_steps"], 25)
-                    self.assertEqual(summary["average_reward"], -50)
+                    self.assertEqual(summary["average_reward"], -250)
 
     def test_partial_last_update_still_bootstraps(self):
         env = WarehouseEnv(stage=5)

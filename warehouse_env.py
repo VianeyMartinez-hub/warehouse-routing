@@ -121,6 +121,8 @@ class WarehouseEnv(gym.Env):
             if not self.delivered and self.forklift_position == self.charging_station:
                 self.battery = 100
             self.battery_depleted = self.battery == 0 and not self.delivered
+            if self.battery_depleted:
+                reward -= 200
 
         if not self.delivered and not self.battery_depleted:
             for obstacle in self.moving_obstacles:
