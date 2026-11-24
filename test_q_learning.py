@@ -333,7 +333,7 @@ class TestSparseQLearning(unittest.TestCase):
                     action, expected_reward = 3, 20
                 else:
                     self.env.battery = 4
-                    action, expected_reward = 0, -2
+                    action, expected_reward = 0, -202
                 state = get_stage5_state(self.env._get_obs())
                 obs, reward, terminated, truncated, info = self.env.step(action)
                 next_state = get_stage5_state(obs)
@@ -455,7 +455,7 @@ class TestStage5Loops(unittest.TestCase):
                 self.assertEqual(summary["timeouts"], 1)
                 self.assertEqual(summary["environment_steps"], 28)
                 self.assertAlmostEqual(summary["success_rate"], 1 / 3)
-                self.assertEqual(summary["average_reward"], -11)
+                self.assertAlmostEqual(summary["average_reward"], -233 / 3)
                 self.assertAlmostEqual(summary["average_steps"], 28 / 3)
                 self.assertEqual(summary["steps_per_successful_delivery"], 2)
 
@@ -564,7 +564,7 @@ class TestStage5StepBudget(unittest.TestCase):
                     self.assertIsNone(summary["average_steps"])
                 else:
                     self.assertEqual(summary["average_steps"], 25)
-                    self.assertEqual(summary["average_reward"], -50)
+                    self.assertEqual(summary["average_reward"], -250)
 
     def test_partial_last_update_still_bootstraps(self):
         env = WarehouseEnv(stage=5)
@@ -668,7 +668,19 @@ class TestStage5StepBudget(unittest.TestCase):
                 settings = json.loads((folder / "settings.json").read_text())
                 self.assertEqual(settings["settings"]["training_step_budget"], 3)
                 self.assertEqual(settings["settings"]["epsilon_decay_steps"], 20000)
+                self.assertEqual(settings["settings"]["rewards"], {
+                    "movement": -1, "blocked": -2, "delivery": 20,
+                    "battery_failure_additional_penalty": -200})
+                environment = settings["settings"]["environment"]
+                self.assertEqual(environment["battery_capacity"], 100)
+                self.assertEqual(environment["battery_cost_per_action"], 4)
+                self.assertEqual(environment["charging_station"], [4, 4])
+                self.assertTrue(environment["delivery_and_charging_before_depletion"])
                 result = json.loads((folder / "seed_0.json").read_text())
+                from run_q_learning_experiment import load_q_table, table_fingerprint
+                restored = load_q_table(folder / result["q_table_file"])
+                self.assertTrue(result["q_table_reload_verified"])
+                self.assertEqual(table_fingerprint(restored)[1], result["q_table_sha256"])
                 self.assertEqual(result["training"]["environment_steps"], 3)
                 self.assertEqual(result["training"]["partial_episodes"], 1)
                 self.assertIsNone(result["training"]["success_rate"])
@@ -676,6 +688,55 @@ class TestStage5StepBudget(unittest.TestCase):
                 summary = json.loads((folder / "summary.json").read_text())
                 self.assertEqual(summary["status"], "complete")
                 self.assertEqual(summary["total_training_environment_steps"], 3)
+
+    def test_q_table_round_trip_preserves_exact_values_and_order(self):
+        from pathlib import Path
+        import tempfile
+        from run_q_learning_experiment import save_q_table, load_q_table, table_fingerprint
+
+        table = {
+            (7, 6, 7, 6, 5, 4, 1, 48, ((5, 3, 3), (7, 8, 4))):
+                np.array([0.1, -201.0, np.nextafter(2.0, 3.0), -0.0]),
+            (0, 0, 7, 6, 5, 4, 0, 100, ((5, 2, 4), (7, 7, 3))):
+                np.array([-7.253310654179753, 0.0, 2.0, -202.0]),
+        }
+        before = table_fingerprint(table)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "table.json"
+            save_q_table(path, table)
+            restored = load_q_table(path)
+            self.assertEqual(list(restored), list(table))
+            for state in table:
+                np.testing.assert_array_equal(restored[state], table[state])
+                self.assertEqual(restored[state].dtype, np.float64)
+            self.assertEqual(table_fingerprint(restored), before)
+            self.assertEqual(table_fingerprint(table), before)
+            second = Path(directory) / "second.json"
+            save_q_table(second, restored)
+            self.assertEqual(path.read_bytes(), second.read_bytes())
+
+    def test_empty_q_table_round_trip(self):
+        from pathlib import Path
+        import tempfile
+        from run_q_learning_experiment import save_q_table, load_q_table
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "table.json"
+            save_q_table(path, {})
+            self.assertEqual(load_q_table(path), {})
+
+    def test_q_table_reload_mismatch_is_rejected(self):
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from run_q_learning_experiment import save_q_table
+
+        state = (0, 0, 7, 6, 5, 4, 0, 100, ((5, 2, 4), (7, 7, 3)))
+        with tempfile.TemporaryDirectory() as directory:
+            with patch("run_q_learning_experiment.load_q_table",
+                       return_value={state: np.ones(4)}):
+                with self.assertRaisesRegex(RuntimeError, "same states and values"):
+                    save_q_table(Path(directory) / "table.json", {state: np.zeros(4)})
 
     def test_runner_works_without_local_pilot_script(self):
         import json
