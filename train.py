@@ -14,7 +14,8 @@ Two training modes, so the curriculum can be compared against a baseline:
     python train.py --mode curriculum              # Stages 1 -> 5
     python train.py --mode direct --stage 5        # straight to Stage 5
 
-Add --no-shaping to turn reward shaping off. Each run writes to runs/<name>/:
+Add --no-shaping to turn reward shaping off. Add --total-steps 250000 to use a
+fixed step budget (the same as the Q-learning baseline) instead of --episodes. Each run writes to runs/<name>/:
     metrics.csv    one row per training episode
     summary.json   settings, stage history and final greedy evaluation
     model.pt       trained network weights
@@ -40,7 +41,7 @@ from warehouse_env import WarehouseEnv
 from wrappers import GoalDirection, PotentialShaping, ScaleObservation
 
 CSV_FIELDS = ["episode", "stage", "review", "env_return", "shaped_return", "steps", "delivered",
-              "battery_depleted", "truncated", "epsilon", "mean_loss", "stage_success_rate"]
+              "battery_depleted", "truncated", "partial", "epsilon", "mean_loss", "stage_success_rate"]
 
 
 def make_env(stage, shaping=True, gamma=0.99, shaping_weight=1.0, goal_direction=True):
@@ -92,8 +93,14 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
           target_update_every=500, epsilon_start=1.0, epsilon_end=0.05, epsilon_decay=20_000,
           stage_epsilon_start=0.3, stage_epsilon_decay=10_000, window=100, threshold=0.9,
           min_episodes=100, max_episodes_per_stage=1500, eval_episodes=100, promotion_eval_episodes=20, review_prob=0.2,
-          out_dir=None, log_every=100, verbose=True):
+          out_dir=None, log_every=100, verbose=True, step_budget=None):
     """Train one DQN agent and return (agent, summary).
+
+    Budget: by default training stops after `episodes` episodes. If
+    `step_budget` is given, it stops after exactly that many environment steps
+    instead (all stages and review episodes count), so DQN gets the same
+    budget as the Q-learning baseline. The last episode may be cut short; it is
+    logged with partial=1 and does not count toward promotion or the best model.
 
     mode="curriculum": start at Stage 1 and move up via Curriculum.
     mode="direct":     train only on `stage` for the whole budget.
@@ -113,6 +120,8 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
     """
     if mode not in ("curriculum", "direct"):
         raise ValueError("[FAIL] mode must be 'curriculum' or 'direct'.")
+    if step_budget is not None and (type(step_budget) is not int or step_budget <= 0):
+        raise ValueError("[FAIL] step_budget must be a positive integer.")
 
     if mode == "curriculum":
         curriculum = Curriculum(window=window, threshold=threshold, min_episodes=min_episodes,
@@ -153,8 +162,17 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
 
     stage_step, total_steps, start = 0, 0, time.time()
     best_rate, best_state, best_info = -1.0, None, None
+    completed_episodes, partial_episodes = 0, 0
     try:
-        for episode in range(1, episodes + 1):
+        episode = 0
+        while True:
+            # Stop when the budget is used up: steps if total_steps is set, else episodes.
+            if step_budget is not None:
+                if total_steps >= step_budget:
+                    break
+            elif episode >= episodes:
+                break
+            episode += 1
             # Review an earlier stage now and then (curriculum only, after Stage 1).
             finished = curriculum.stages[:curriculum.index]
             review = mode == "curriculum" and bool(finished) and review_rng.random() < review_prob
@@ -181,6 +199,14 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
                 if len(buffer) >= max(warmup, batch_size):
                     losses.append(agent.learn(buffer.sample(batch_size)))
 
+                if step_budget is not None and total_steps >= step_budget:
+                    break  # budget used up mid-episode; this episode is partial
+
+            partial = not done
+            if partial:
+                partial_episodes += 1
+            else:
+                completed_episodes += 1
             delivered = bool(info.get("delivered"))
             row = {
                 "episode": episode,
@@ -192,11 +218,13 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
                 "delivered": int(delivered),
                 "battery_depleted": int(bool(info.get("battery_depleted"))),
                 "truncated": int(truncated),
+                "partial": int(partial),
                 "epsilon": round(agent.epsilon.value(stage_step), 4),
                 "mean_loss": round(float(np.mean(losses)), 5) if losses else "",
             }
             # Review episodes train the network but don't count toward promotion.
-            promotion = None if review else curriculum.record(env_return, steps, delivered, episode)
+            # A partial (budget-cut) episode isn't a fair success/failure, so it doesn't count either.
+            promotion = None if (review or partial) else curriculum.record(env_return, steps, delivered, episode)
             row["stage_success_rate"] = round(curriculum.success_rate(), 3) if not promotion else \
                 curriculum.history[-1]["success_rate"]
             if writer:
@@ -204,7 +232,7 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
 
             # Best model: copy the network when the current stage's rolling success
             # reaches a new high over a full window.
-            if not review and not promotion and len(curriculum.logger.recent_episodes) >= window \
+            if not review and not partial and not promotion and len(curriculum.logger.recent_episodes) >= window \
                     and curriculum.success_rate() > best_rate:
                 best_rate = curriculum.success_rate()
                 best_state = copy.deepcopy(agent.q_network.state_dict())
@@ -264,8 +292,11 @@ def train(mode="curriculum", stage=5, episodes=4000, seed=0, shaping=True, shapi
         "shaping": shaping,
         "double_dqn": double_dqn,
         "goal_direction": goal_direction,
-        "episodes": episodes,
+        "episodes": episodes if step_budget is None else None,
+        "step_budget": step_budget,
         "total_steps": total_steps,
+        "completed_episodes": completed_episodes,
+        "partial_episodes": partial_episodes,
         "train_seconds": round(time.time() - start, 1),
         "final_training_stage": curriculum.stage,
         "stage_history": curriculum.history,
@@ -308,6 +339,8 @@ def main():
     parser.add_argument("--stage", type=int, default=5, choices=[1, 2, 3, 4, 5],
                         help="Stage for --mode direct (ignored by the curriculum).")
     parser.add_argument("--episodes", type=int, default=4000)
+    parser.add_argument("--total-steps", type=int, default=None,
+                        help="Stop after exactly this many environment steps (overrides --episodes).")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-shaping", action="store_true")
     parser.add_argument("--no-goal-direction", action="store_true",
@@ -334,7 +367,7 @@ def main():
     train(mode=args.mode, stage=args.stage, episodes=args.episodes, seed=args.seed,
           shaping=shaping, shaping_weight=args.shaping_weight, double_dqn=double_dqn, goal_direction=goal_direction, threshold=args.threshold,
           max_episodes_per_stage=args.max_episodes_per_stage, eval_episodes=args.eval_episodes, review_prob=args.review_prob,
-          out_dir=Path("runs") / name)
+          out_dir=Path("runs") / name, step_budget=args.total_steps)
 
 
 if __name__ == "__main__":
