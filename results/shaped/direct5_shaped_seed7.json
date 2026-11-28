@@ -1,0 +1,68 @@
+{
+  "mode": "direct",
+  "seed": 7,
+  "shaping": true,
+  "double_dqn": true,
+  "goal_direction": true,
+  "episodes": null,
+  "step_budget": 250000,
+  "total_steps": 250000,
+  "completed_episodes": 2857,
+  "partial_episodes": 1,
+  "train_seconds": 1896.9,
+  "final_training_stage": 5,
+  "stage_history": [],
+  "evaluation": [
+    {
+      "stage": 5,
+      "episodes": 100,
+      "success_rate": 0.02,
+      "average_return": -195.82,
+      "average_steps": 196.24,
+      "average_steps_per_delivery": 12.0,
+      "battery_failures": 0
+    }
+  ],
+  "best": {
+    "stage": 5,
+    "episode": 2100,
+    "training_success_rate": 0.08,
+    "evaluation": [
+      {
+        "stage": 5,
+        "episodes": 100,
+        "success_rate": 0.0,
+        "average_return": -200.0,
+        "average_steps": 200.0,
+        "average_steps_per_delivery": null,
+        "battery_failures": 0
+      }
+    ]
+  },
+  "settings": {
+    "stage": 5,
+    "shaping_weight": 1.0,
+    "gamma": 0.99,
+    "learning_rate": 0.0005,
+    "batch_size": 64,
+    "buffer_size": 100000,
+    "warmup": 1000,
+    "target_update_every": 500,
+    "epsilon": [
+      1.0,
+      0.05,
+      20000
+    ],
+    "stage_epsilon": [
+      0.3,
+      0.05,
+      10000
+    ],
+    "window": 100,
+    "threshold": 0.9,
+    "min_episodes": 100,
+    "max_episodes_per_stage": 1500,
+    "promotion_eval_episodes": 20,
+    "review_prob": 0.2
+  }
+}
