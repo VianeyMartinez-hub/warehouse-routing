@@ -1,0 +1,186 @@
+{
+  "mode": "curriculum",
+  "seed": 42,
+  "shaping": false,
+  "double_dqn": true,
+  "goal_direction": true,
+  "episodes": null,
+  "step_budget": 250000,
+  "total_steps": 250000,
+  "completed_episodes": 1701,
+  "partial_episodes": 1,
+  "train_seconds": 7025.4,
+  "final_training_stage": 3,
+  "stage_history": [
+    {
+      "stage": 1,
+      "episodes": 121,
+      "ended_at_episode": 121,
+      "success_rate": 0.9,
+      "reason": "mastered",
+      "evaluation": [
+        {
+          "stage": 1,
+          "episodes": 20,
+          "success_rate": 1.0,
+          "average_return": 13.0,
+          "average_steps": 8.0,
+          "average_steps_per_delivery": 8.0,
+          "battery_failures": 0
+        }
+      ]
+    },
+    {
+      "stage": 2,
+      "episodes": 189,
+      "ended_at_episode": 367,
+      "success_rate": 0.9,
+      "reason": "mastered",
+      "evaluation": [
+        {
+          "stage": 1,
+          "episodes": 20,
+          "success_rate": 1.0,
+          "average_return": 13.0,
+          "average_steps": 8.0,
+          "average_steps_per_delivery": 8.0,
+          "battery_failures": 0
+        },
+        {
+          "stage": 2,
+          "episodes": 20,
+          "success_rate": 1.0,
+          "average_return": 7.0,
+          "average_steps": 14.0,
+          "average_steps_per_delivery": 14.0,
+          "battery_failures": 0
+        }
+      ]
+    }
+  ],
+  "evaluation": [
+    {
+      "stage": 1,
+      "episodes": 100,
+      "success_rate": 1.0,
+      "average_return": 13.0,
+      "average_steps": 8.0,
+      "average_steps_per_delivery": 8.0,
+      "battery_failures": 0
+    },
+    {
+      "stage": 2,
+      "episodes": 100,
+      "success_rate": 0.0,
+      "average_return": -200.0,
+      "average_steps": 200.0,
+      "average_steps_per_delivery": null,
+      "battery_failures": 0
+    },
+    {
+      "stage": 3,
+      "episodes": 100,
+      "success_rate": 0.0,
+      "average_return": -200.0,
+      "average_steps": 200.0,
+      "average_steps_per_delivery": null,
+      "battery_failures": 0
+    },
+    {
+      "stage": 4,
+      "episodes": 100,
+      "success_rate": 0.0,
+      "average_return": -202.03,
+      "average_steps": 200.0,
+      "average_steps_per_delivery": null,
+      "battery_failures": 0
+    },
+    {
+      "stage": 5,
+      "episodes": 100,
+      "success_rate": 0.0,
+      "average_return": -225.0,
+      "average_steps": 25.0,
+      "average_steps_per_delivery": null,
+      "battery_failures": 100
+    }
+  ],
+  "best": {
+    "stage": 3,
+    "episode": 1258,
+    "training_success_rate": 0.22,
+    "evaluation": [
+      {
+        "stage": 1,
+        "episodes": 100,
+        "success_rate": 1.0,
+        "average_return": 13.0,
+        "average_steps": 8.0,
+        "average_steps_per_delivery": 8.0,
+        "battery_failures": 0
+      },
+      {
+        "stage": 2,
+        "episodes": 100,
+        "success_rate": 0.0,
+        "average_return": -200.0,
+        "average_steps": 200.0,
+        "average_steps_per_delivery": null,
+        "battery_failures": 0
+      },
+      {
+        "stage": 3,
+        "episodes": 100,
+        "success_rate": 0.0,
+        "average_return": -200.0,
+        "average_steps": 200.0,
+        "average_steps_per_delivery": null,
+        "battery_failures": 0
+      },
+      {
+        "stage": 4,
+        "episodes": 100,
+        "success_rate": 0.03,
+        "average_return": -196.33,
+        "average_steps": 194.85,
+        "average_steps_per_delivery": 28.333333333333332,
+        "battery_failures": 0
+      },
+      {
+        "stage": 5,
+        "episodes": 100,
+        "success_rate": 0.01,
+        "average_return": -222.89,
+        "average_steps": 24.92,
+        "average_steps_per_delivery": 17.0,
+        "battery_failures": 99
+      }
+    ]
+  },
+  "settings": {
+    "stage": 5,
+    "shaping_weight": 1.0,
+    "gamma": 0.99,
+    "learning_rate": 0.0005,
+    "batch_size": 64,
+    "buffer_size": 100000,
+    "warmup": 1000,
+    "target_update_every": 500,
+    "epsilon": [
+      1.0,
+      0.05,
+      20000
+    ],
+    "stage_epsilon": [
+      0.3,
+      0.05,
+      10000
+    ],
+    "window": 100,
+    "threshold": 0.9,
+    "min_episodes": 100,
+    "max_episodes_per_stage": 1500,
+    "promotion_eval_episodes": 20,
+    "review_prob": 0.2
+  }
+}
